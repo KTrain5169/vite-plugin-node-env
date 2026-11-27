@@ -493,6 +493,17 @@ export function node(opts: PluginOptions): Plugin {
     );
   }
 
+  // Entry-less mode offers the worker runtime to the environment; a framework
+  // whose dev middleware must evaluate modules in-process opts out here and
+  // keeps its own dev.createEnvironment.
+  const providesDevRuntime = opts.devRuntime !== false;
+
+  if (!providesDevRuntime && backendMode) {
+    throw new Error(
+      "opts.devRuntime cannot be false in backend mode: the plugin's own entry can only be served through its dev runtime.",
+    );
+  }
+
   const runtimes = new WeakMap<DevEnvironment, NodeRuntime>();
   const rpcHosts = new WeakMap<DevEnvironment, NodeRpcHost>();
 
@@ -571,9 +582,16 @@ export function node(opts: PluginOptions): Plugin {
           [environmentName]: {
             consumer: "server",
 
-            dev: {
-              createEnvironment: createDevEnvironmentFn,
-            },
+            // With `devRuntime: false` the environment's dev runtime is left
+            // to its owner (usually the framework plugin), so it must not be
+            // claimed here.
+            ...(providesDevRuntime
+              ? {
+                  dev: {
+                    createEnvironment: createDevEnvironmentFn,
+                  },
+                }
+              : {}),
 
             // Backend mode owns the environment's build outright. Framework
             // mode (no `entry`) deliberately injects no build configuration:
@@ -722,19 +740,23 @@ export function node(opts: PluginOptions): Plugin {
       // runtime is only an offer. A framework owning the environment instead is
       // the intended arrangement, not a conflict, so staying silent is correct.
       // The comparison still has to happen unconditionally: it is what
-      // distinguishes "lost the merge" from "won the merge" below.
-      if (createEnvironment !== undefined && createEnvironment !== createDevEnvironmentFn) {
-        if (backendMode) {
+      // distinguishes "lost the merge" from "won the merge" below. When the
+      // plugin does not provide a dev runtime at all, there is nothing to
+      // compare and nothing to warn about.
+      if (providesDevRuntime) {
+        if (createEnvironment !== undefined && createEnvironment !== createDevEnvironmentFn) {
+          if (backendMode) {
+            logger.warn(
+              `[vite-plugin-node-env] Another plugin replaced the dev runtime (dev.createEnvironment) for the "${environmentName}" environment; this plugin's worker runtime was overridden by config merge order. ` +
+                `Pick an environment name not owned by the other plugin via opts.environment.`,
+            );
+          }
+        } else if (foreignDevRuntime) {
           logger.warn(
-            `[vite-plugin-node-env] Another plugin replaced the dev runtime (dev.createEnvironment) for the "${environmentName}" environment; this plugin's worker runtime was overridden by config merge order. ` +
-              `Pick an environment name not owned by the other plugin via opts.environment.`,
+            `[vite-plugin-node-env] Another plugin also configures dev.createEnvironment for the "${environmentName}" environment. ` +
+              `This plugin's worker runtime won by config merge order and the other plugin's dev runtime is unused.`,
           );
         }
-      } else if (foreignDevRuntime) {
-        logger.warn(
-          `[vite-plugin-node-env] Another plugin also configures dev.createEnvironment for the "${environmentName}" environment. ` +
-            `This plugin's worker runtime won by config merge order and the other plugin's dev runtime is unused.`,
-        );
       }
 
       // srvx is checked here rather than in buildStart so a dev session fails with the
@@ -828,6 +850,12 @@ export function node(opts: PluginOptions): Plugin {
     },
 
     configureServer(server) {
+      // Without this plugin's dev runtime the environment — and with it every
+      // dev request — is owned by another plugin. There is nothing to wire up.
+      if (!providesDevRuntime) {
+        return;
+      }
+
       const environment = server.environments[environmentName];
 
       if (!environment) {

@@ -1,4 +1,4 @@
-import type { MessagePort } from "node:worker_threads";
+import type { MessagePort, Transferable } from "node:worker_threads";
 import { EvaluatedModules, type ModuleRunner } from "vite/module-runner";
 
 /**
@@ -13,8 +13,9 @@ import { EvaluatedModules, type ModuleRunner } from "vite/module-runner";
  *
  * Values crossing the boundary are deep-walked: functions become callable
  * references (in both directions), `Request`/`Response` objects are
- * serialized with buffered bodies, plain objects/arrays are walked, and
- * everything else must be structured-cloneable.
+ * serialized with buffered bodies, symbols are converted into markers
+ * (registered symbols keep their identity), plain objects/arrays are
+ * walked, and everything else must be structured-cloneable.
  *
  * The protocol runs on a dedicated `MessagePort`, separate from the hot
  * channel (module fetching/HMR) and the backend request channel.
@@ -25,6 +26,8 @@ export type RpcSide = "main" | "worker";
 const FN_KIND = "__vite-plugin-node-env:fn";
 const REQUEST_KIND = "__vite-plugin-node-env:request";
 const RESPONSE_KIND = "__vite-plugin-node-env:response";
+const SYMBOL_KIND = "__vite-plugin-node-env:symbol";
+const HEADERS_KIND = "__vite-plugin-node-env:headers";
 
 const CIRCULAR_ERROR =
   "vite-plugin-node-env: circular value cannot cross the worker boundary (wrap it in a function export instead)";
@@ -98,7 +101,20 @@ interface ResponseMarker {
   body?: ArrayBuffer;
 }
 
-type RpcMarker = FnMarker | RequestMarker | ResponseMarker;
+interface SymbolMarker {
+  kind: typeof SYMBOL_KIND;
+  /** The symbol's description (for registered symbols, also its registry key). */
+  description?: string;
+  /** Set when the symbol came from the cross-realm symbol registry. */
+  registered: boolean;
+}
+
+interface HeadersMarker {
+  kind: typeof HEADERS_KIND;
+  headers: [string, string][];
+}
+
+type RpcMarker = FnMarker | RequestMarker | ResponseMarker | SymbolMarker | HeadersMarker;
 
 type DistributiveOmit<T, K extends keyof T> = T extends unknown ? Omit<T, K> : never;
 
@@ -148,6 +164,10 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  * callable references instead of reaching `postMessage` and raising
  * `DataCloneError`.
  *
+ * `Headers` is deliberately absent: Node's structured clone rejects it, so it
+ * is serialized as a marker instead. `ReadableStream` is also absent — it is
+ * transferred via the postMessage transfer list rather than cloned.
+ *
  * A function held inside a `Map`/`Set` still cannot cross the boundary; that
  * is a known limitation rather than a silent failure.
  */
@@ -163,8 +183,7 @@ function isNativeCloneable(value: object): boolean {
     value instanceof DataView ||
     ArrayBuffer.isView(value) ||
     value instanceof Error ||
-    (typeof Blob !== "undefined" && value instanceof Blob) ||
-    (typeof Headers !== "undefined" && value instanceof Headers)
+    (typeof Blob !== "undefined" && value instanceof Blob)
   );
 }
 
@@ -281,18 +300,20 @@ export class RpcPeer {
     await this.ready;
 
     const serializedArgs: unknown[] = [];
+    const transfer: Transferable[] = [];
 
     for (const arg of args) {
-      serializedArgs.push(await this.serialize(arg));
+      serializedArgs.push(await this.serialize(arg, new Set(), transfer));
     }
 
-    const value = await this.send({ type: "call", ref, args: serializedArgs });
+    const value = await this.send({ type: "call", ref, args: serializedArgs }, transfer);
 
     return this.hydrate(value);
   }
 
   private send(
     message: DistributiveOmit<RpcImportMessage | RpcCallMessage, "from" | "id">,
+    transfer: Transferable[] = [],
   ): Promise<unknown> {
     const id = ++this.nextRequestId;
 
@@ -302,7 +323,7 @@ export class RpcPeer {
       const payload = { ...message, from: this.side, id } as RpcMessage;
 
       try {
-        this.port.postMessage(payload);
+        this.port.postMessage(payload, transfer);
       } catch (error) {
         this.pending.delete(id);
 
@@ -386,14 +407,18 @@ export class RpcPeer {
 
       const result = await fn(...args);
 
-      const value = await this.serialize(result);
+      const transfer: Transferable[] = [];
+      const value = await this.serialize(result, new Set(), transfer);
 
-      this.port.postMessage({
-        type: "result",
-        from: message.from,
-        id: message.id,
-        value,
-      } satisfies RpcResultMessage);
+      this.port.postMessage(
+        {
+          type: "result",
+          from: message.from,
+          id: message.id,
+          value,
+        } satisfies RpcResultMessage,
+        transfer,
+      );
     } catch (error) {
       this.respondError(message, error);
     }
@@ -403,14 +428,18 @@ export class RpcPeer {
     try {
       const module = await this.onImport!(message.moduleId);
 
-      const value = await this.serialize(module);
+      const transfer: Transferable[] = [];
+      const value = await this.serialize(module, new Set(), transfer);
 
-      this.port.postMessage({
-        type: "result",
-        from: message.from,
-        id: message.id,
-        value,
-      } satisfies RpcResultMessage);
+      this.port.postMessage(
+        {
+          type: "result",
+          from: message.from,
+          id: message.id,
+          value,
+        } satisfies RpcResultMessage,
+        transfer,
+      );
     } catch (error) {
       this.respondError(message, error);
     }
@@ -425,13 +454,32 @@ export class RpcPeer {
     } satisfies RpcErrorMessage);
   }
 
-  private async serialize(value: unknown, seen: Set<object> = new Set()): Promise<unknown> {
+  private async serialize(
+    value: unknown,
+    seen: Set<object> = new Set(),
+    transfer: Transferable[] = [],
+  ): Promise<unknown> {
     if (typeof value === "function") {
       const ref = ++this.nextRefId;
 
       this.provided.set(ref, value);
 
       return { kind: FN_KIND, ref } satisfies FnMarker;
+    }
+
+    // Symbols cannot cross via the structured clone algorithm, so they are
+    // converted into markers. Registered symbols (created with `Symbol.for`)
+    // keep their identity on the other side; plain symbols are recreated from
+    // their description and are therefore equal only by description. React's
+    // element `$$typeof`, the main consumer here, is a registered symbol.
+    if (typeof value === "symbol") {
+      const registeredKey = Symbol.keyFor(value);
+
+      return {
+        kind: SYMBOL_KIND,
+        description: value.description ?? undefined,
+        registered: registeredKey !== undefined,
+      } satisfies SymbolMarker;
     }
 
     if (typeof value !== "object" || value === null) {
@@ -458,6 +506,24 @@ export class RpcPeer {
       } satisfies ResponseMarker;
     }
 
+    // Node's structured clone algorithm rejects `Headers` (unlike browsers),
+    // so they are converted into plain entries and rebuilt on the other side.
+    if (value instanceof Headers) {
+      return {
+        kind: HEADERS_KIND,
+        headers: [...value] as [string, string][],
+      } satisfies HeadersMarker;
+    }
+
+    // Streams cannot be cloned, only transferred. They are kept in the payload
+    // as-is and listed for transfer, so the other side receives a live stream
+    // rather than a drained shell. Everything else must be serializable.
+    if (typeof ReadableStream !== "undefined" && value instanceof ReadableStream) {
+      transfer.push(value);
+
+      return value;
+    }
+
     if (Array.isArray(value)) {
       if (seen.has(value)) {
         throw new Error(CIRCULAR_ERROR);
@@ -472,7 +538,7 @@ export class RpcPeer {
       const out: unknown[] = [];
 
       for (const item of value) {
-        out.push(await this.serialize(item, tracked));
+        out.push(await this.serialize(item, tracked, transfer));
       }
 
       return out;
@@ -498,7 +564,7 @@ export class RpcPeer {
       const out: Record<string, unknown> = {};
 
       for (const [key, item] of Object.entries(value)) {
-        out[key] = await this.serialize(item, tracked);
+        out[key] = await this.serialize(item, tracked, transfer);
       }
 
       return out;
@@ -516,6 +582,12 @@ export class RpcPeer {
 
     if (marker !== undefined) {
       return marker;
+    }
+
+    // A stream that was transferred arrives as a live `ReadableStream`; walk
+    // the object would drain it into an empty shell.
+    if (typeof ReadableStream !== "undefined" && value instanceof ReadableStream) {
+      return value;
     }
 
     if (Array.isArray(value)) {
@@ -571,6 +643,18 @@ export class RpcPeer {
           statusText,
           headers: new Headers(headers),
         });
+      }
+
+      case SYMBOL_KIND: {
+        const { description, registered } = marker as SymbolMarker;
+
+        return registered ? Symbol.for(description ?? "") : Symbol(description);
+      }
+
+      case HEADERS_KIND: {
+        const { headers } = marker as HeadersMarker;
+
+        return new Headers(headers);
       }
     }
 

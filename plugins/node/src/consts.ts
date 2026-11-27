@@ -16,7 +16,19 @@ export interface PluginOptions {
   environment?: string;
   serverType?: "node" | "web";
   external?: string[];
-  outputRunnableCli?: boolean;
+  /**
+   * Emit a runnable Node CLI next to the environment's build output that
+   * serves it (`srvx` over the built server entry).
+   *
+   * In framework mode (no `entry`) the CLI imports the framework's server
+   * build, which is auto-discovered from the environment's build input.
+   * Frameworks whose server build does not default-export a fetch-style
+   * handler can instead pass a module id as a string: the module's default
+   * export is what the CLI serves, which allows writing an adapter such as
+   * `export default { fetch: createRequestHandler(build) }` around the
+   * framework's server build.
+   */
+  outputRunnableCli?: boolean | string;
   /**
    * Skip all build and preview configuration for the target environment
    * (no injected build entries, no outDir, no CLI output, no preview
@@ -27,6 +39,21 @@ export interface PluginOptions {
    * Requires `entry`.
    */
   devOnly?: boolean;
+  /**
+   * Do not provide the dev runtime for the environment (default: provide
+   * it), leaving `dev.createEnvironment` to whoever owns the environment,
+   * usually the framework's own in-process dev runtime.
+   *
+   * Only meaningful without `entry`: some frameworks' dev middleware require
+   * the environment's modules to be evaluated in the same process that drives
+   * SSR (they import the server build through the environment's runner and
+   * run the request handler and the render pipeline themselves), which a
+   * worker-isolated runner cannot satisfy — hooks in route components would
+   * run in a React instance with no active render. The plugin still
+   * contributes its build-time outputs (opt-in runnable CLI via
+   * `outputRunnableCli`).
+   */
+  devRuntime?: boolean;
 }
 
 export interface RequestMessage {
