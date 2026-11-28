@@ -1,5 +1,10 @@
-import { isAbsolute, resolve as resolvePath, relative as relativePath } from "node:path";
-import { existsSync } from "node:fs";
+import {
+  isAbsolute,
+  join as joinPath,
+  resolve as resolvePath,
+  relative as relativePath,
+} from "node:path";
+import { existsSync, writeFileSync } from "node:fs";
 import {
   DevEnvironment,
   createRunnableDevEnvironment,
@@ -36,12 +41,24 @@ type EnvironmentBuildInput = string | string[] | Record<string, string> | undefi
  */
 interface EnvironmentConfigLike {
   build?: {
+    outDir?: string;
     rolldownOptions?: { input?: EnvironmentBuildInput };
     rollupOptions?: { input?: EnvironmentBuildInput };
   };
   dev?: {
     createEnvironment?: unknown;
   };
+}
+
+/**
+ * Relaxed view of a bundle entry, so the writeBundle handler does not
+ * depend on Rolldown's exact chunk types.
+ */
+interface PartialBundleEntry {
+  type: "chunk" | "asset";
+  isEntry?: boolean;
+  fileName: string;
+  facadeModuleId?: string;
 }
 
 function readEnvironmentConfig(
@@ -116,7 +133,12 @@ function getBuildCode(entryPath: string, serverType: string) {
 import { toFetchHandler } from 'srvx/node'
 import handler from ${JSON.stringify(entryPath)}
 
-export default toFetchHandler(handler)
+// srvx treats a handler with a third "next" argument as Connect-style
+// middleware and ends the response itself when the stack runs out, which
+// skips Express/connect's own 404 finalhandler (unmatched routes would
+// answer an empty 200). The two-argument wrapper matches what
+// http.createServer(handler) does, so the app installs its own finalhandler.
+export default toFetchHandler((req, res) => handler(req, res))
 `;
   }
 
@@ -233,9 +255,19 @@ function describeValue(value: unknown): string {
   return `a ${typeof value}`;
 }
 
-function serverCliCode(serverType: string, importSource: string) {
-  return `
-#!/usr/bin/env node
+/**
+ * Client-build discovery for the runnable CLI's static middleware, computed
+ * from the resolved config at build time.
+ */
+interface CliStaticOptions {
+  /** Path of the client build output, relative to the emitted CLI file. */
+  clientDir: string;
+  /** The resolved `base` asset URLs are served under. */
+  base: string;
+}
+
+function serverCliCode(serverType: string, importSource: string, staticOptions?: CliStaticOptions) {
+  return `#!/usr/bin/env node
 
 import entry from ${JSON.stringify(importSource)}
 
@@ -243,7 +275,14 @@ const fetch = ${serverType === "node" ? "entry" : "entry.fetch"}
 
 import { parseArgs } from "node:util";
 import { serve } from "srvx";
-import { loggerMiddleware } from "srvx/log";
+import { loggerMiddleware } from "srvx/log";${
+    staticOptions
+      ? `
+import { fileURLToPath } from "node:url";
+import { existsSync } from "node:fs";
+import { staticMiddleware } from "srvx/static";`
+      : ""
+  }
 
 const args = parseArgs({
   options: {
@@ -335,11 +374,42 @@ const termHandler = async () => {
     await server.close()
 }
 
+const middleware = [loggerMiddleware()]
+
+${
+  staticOptions
+    ? `
+// Client build output baked in from the resolved config at build time. Falls
+// through to the handler when the directory is missing (e.g. a stale path
+// after moving the build output).
+const clientDir = fileURLToPath(new URL(${JSON.stringify(staticOptions.clientDir)}, import.meta.url))
+const serveClientFiles = existsSync(clientDir) ? staticMiddleware({ dir: clientDir }) : undefined
+
+if (serveClientFiles) {
+  middleware.push(
+    ${JSON.stringify(staticOptions.base)} === "/"
+      ? serveClientFiles
+      : (request, next) => {
+          const url = new URL(request.url)
+
+          if (url.pathname.startsWith(${JSON.stringify(staticOptions.base)})) {
+            url.pathname = url.pathname.slice(${JSON.stringify(staticOptions.base)}.length - 1) || "/"
+
+            return serveClientFiles(new Request(url, request), next)
+          }
+
+          return next()
+        },
+  )
+}
+`
+    : ""
+}
 console.log(\`🚀 Starting server...\`)
 
 const server = serve({
   fetch,
-  middleware: [loggerMiddleware()],
+  middleware,
   hostname: args.values.host,
   port,
   protocol: args.values.protocol,
@@ -397,7 +467,9 @@ if (import.meta.hot) {
 }
 
 export function fetch(request) {
-  ${isNode ? "return fetchNodeHandler(current, request)" : "return current.fetch(request)"}
+  // Two-argument wrapper: see getBuildCode for why a bare Node handler must
+  // not be handed to srvx with its "next" argument visible.
+  ${isNode ? "return fetchNodeHandler((req, res) => current(req, res), request)" : "return current.fetch(request)"}
 }
 `;
 }
@@ -504,6 +576,12 @@ export function node(opts: PluginOptions): Plugin {
     );
   }
 
+  if (backendMode && typeof opts.outputRunnableCli === "string") {
+    throw new Error(
+      "opts.outputRunnableCli does not take a module id in backend mode: the CLI already serves the configured entry. Pass true or false instead.",
+    );
+  }
+
   const runtimes = new WeakMap<DevEnvironment, NodeRuntime>();
   const rpcHosts = new WeakMap<DevEnvironment, NodeRpcHost>();
 
@@ -520,14 +598,21 @@ export function node(opts: PluginOptions): Plugin {
   // known.
   let foreignDevRuntime = false;
 
-  // Framework mode with `outputRunnableCli: true`: the framework's server
-  // build, which the runnable CLI imports. Discovered in `configEnvironment`.
-  let frameworkServerBuild: string | undefined;
+  // Client-build discovery for the runnable CLI's static middleware.
+  // Framework mode only: every real framework builds a client environment,
+  // while backend-only projects also have a default `client` environment in
+  // the resolved config whose output directory is never built — baking it
+  // would point the middleware at a stale or wrong directory (the bare dist
+  // root). Mixed client & server backends get an explicit opt-in when that
+  // feature lands.
+  let cliStatic: CliStaticOptions | undefined;
 
   // Only generate a CLI in framework mode when the user asked for it
-  // explicitly. The default is off there, because the framework normally
+  // explicitly — boolean (auto-discovered framework server build) or string
+  // (adapter module). The default is off there, because the framework normally
   // supplies its own production runner.
-  const frameworkCliRequested = !backendMode && opts.outputRunnableCli === true;
+  const frameworkCliRequested =
+    !backendMode && opts.outputRunnableCli !== undefined && opts.outputRunnableCli !== false;
 
   // Build input keys. Deliberately not `entry`: React Router (and other
   // frameworks) use that key for their own server build, and Vite's config
@@ -624,43 +709,6 @@ export function node(opts: PluginOptions): Plugin {
     },
 
     /**
-     * Framework mode, opt-in runnable CLI.
-     */
-    configEnvironment(name, envConfig) {
-      if (name !== environmentName || !frameworkCliRequested) {
-        return;
-      }
-
-      const build = envConfig.build as Record<string, unknown> | undefined;
-
-      if (!build) {
-        return;
-      }
-
-      const rolldownOptions = (build.rolldownOptions ?? build.rollupOptions ?? {}) as Record<
-        string,
-        unknown
-      >;
-
-      const input = rolldownOptions.input as EnvironmentBuildInput;
-
-      frameworkServerBuild = findFrameworkServerBuild(input, root);
-
-      if (frameworkServerBuild === undefined) {
-        return;
-      }
-
-      if (typeof input === "string") {
-        rolldownOptions.input = { index: input, cli: virtualServerId };
-        return;
-      }
-
-      if (input && !Array.isArray(input)) {
-        (input as Record<string, string>).cli = virtualServerId;
-      }
-    },
-
-    /**
      * Validate the entry's shape before the build runs, so a wrong
      * `serverType` fails the build rather than a server that only breaks once
      * started. The module is loaded through Vite's own pipeline, so this works
@@ -691,9 +739,10 @@ export function node(opts: PluginOptions): Plugin {
 
       async handler(builder) {
         // devOnly hands the build entirely to whoever owns the environment.
-        // Framework mode normally builds nothing of its own; it only builds
-        // when an opt-in runnable CLI was injected above.
-        if (devOnly || (!backendMode && !frameworkCliRequested)) {
+        // Framework mode builds nothing of its own either: the framework's
+        // build emits the server entry and this plugin writes the runnable
+        // CLI next to it from the writeBundle hook.
+        if (devOnly || !backendMode) {
           return;
         }
 
@@ -780,6 +829,149 @@ export function node(opts: PluginOptions): Plugin {
 
         assertSrvxIsResolvable(root, reasons);
       }
+
+      // Static middleware discovery is framework-only: see the `cliStatic`
+      // declaration above for why backend mode must not bake a client dir.
+      if (cliGenerated && frameworkCliRequested) {
+        const serverBuild = readEnvironmentConfig(resolvedConfig, environmentName)?.build;
+        const clientBuild = readEnvironmentConfig(resolvedConfig, "client")?.build;
+
+        const serverOutDir = serverBuild?.outDir
+          ? resolvePath(root, serverBuild.outDir)
+          : resolvePath(root, `dist/${environmentName}`);
+        const clientOutDir = clientBuild?.outDir
+          ? resolvePath(root, clientBuild.outDir)
+          : undefined;
+
+        if (clientOutDir !== undefined) {
+          const relative = relativePath(serverOutDir, clientOutDir).replace(/\\/g, "/");
+
+          if (relative !== "" && !isAbsolute(relative)) {
+            // Resolved via import.meta.url at runtime, so the CLI works no
+            // matter which directory it is launched from.
+            cliStatic = { clientDir: relative, base: resolvedConfig.base };
+          } else {
+            logger.warn(
+              `[vite-plugin-node-env] The client build output (${clientOutDir}) is not reachable ` +
+                `via a relative path from the server build output (${serverOutDir}); ` +
+                `the runnable CLI will serve server responses only, without static assets.`,
+            );
+          }
+        }
+      }
+    },
+
+    /**
+     * Framework mode, opt-in runnable CLI.
+     *
+     * Written after the framework's own build completes rather than injected
+     * as an extra build input: some frameworks' tooling (dev-server plugins,
+     * preview plugins, adapters) assumes the environment's build input is a
+     * single string, which a second input would break. The environment's
+     * emitted server entry is discovered from the actual bundle.
+     *
+     * Output hooks only run during builds, so dev sessions never generate a
+     * CLI; the command guard below keeps that true even if some future
+     * code path invokes output hooks outside a build.
+     */
+    writeBundle: {
+      order: "post",
+
+      async handler(outputOptions, bundle) {
+        if (
+          command !== "build" ||
+          backendMode ||
+          !frameworkCliRequested ||
+          fullConfig === undefined
+        ) {
+          return;
+        }
+
+        const environment = this.environment;
+
+        if (environment !== undefined && environment.name !== environmentName) {
+          return;
+        }
+
+        const outDir = outputOptions.dir;
+
+        if (outDir === undefined) {
+          return;
+        }
+
+        const chunks = Object.values(
+          bundle as Record<string, PartialBundleEntry | undefined>,
+        ).filter((entry): entry is PartialBundleEntry => {
+          return entry?.type === "chunk" && entry.isEntry === true;
+        });
+
+        if (chunks.length === 0) {
+          return;
+        }
+
+        // With a single entry the choice is obvious. With several (some
+        // adapters add their own), pick the one matching the framework's
+        // server build from the environment's build input.
+        let entryFile: string | undefined;
+
+        if (chunks.length === 1) {
+          entryFile = chunks[0].fileName;
+        } else {
+          const serverInput = findFrameworkServerBuild(
+            getBuildInput(readEnvironmentConfig(fullConfig, environmentName)),
+            root,
+          );
+
+          const match = chunks.find((chunk) => {
+            const facade = chunk.facadeModuleId?.replace(/^\0/, "").replace(/\\/g, "/");
+
+            return (
+              facade !== undefined &&
+              serverInput !== undefined &&
+              facade === normalizeServerBuildId(serverInput, root).replace(/\\/g, "/")
+            );
+          });
+
+          entryFile = match?.fileName;
+        }
+
+        if (entryFile === undefined) {
+          fullConfig.logger.warn(
+            `[vite-plugin-node-env] The runnable CLI was skipped: the "${environmentName}" environment ` +
+              `has multiple build entries and none of them could be identified as the framework's server build.`,
+          );
+
+          return;
+        }
+
+        // A module id is turned into a relative import from the emitted CLI
+        // (absolute Windows paths are not valid ESM specifiers, and relative
+        // paths survive moving the project around). Virtual ids pass through.
+        let importSource: string;
+
+        if (typeof opts.outputRunnableCli === "string") {
+          const adapterId = normalizeServerBuildId(opts.outputRunnableCli, root);
+
+          importSource = isAbsolute(adapterId)
+            ? (() => {
+                const rel = relativePath(outDir, adapterId).replace(/\\/g, "/");
+
+                // ESM specifiers must be explicitly relative.
+                return rel.startsWith(".") ? rel : `./${rel}`;
+              })()
+            : adapterId;
+        } else {
+          importSource = `./${entryFile.replace(/\\/g, "/")}`;
+        }
+
+        const cliPath = joinPath(outDir, "cli.js");
+
+        writeFileSync(cliPath, serverCliCode(serverType, importSource, cliStatic));
+
+        fullConfig.logger.info(
+          `[vite-plugin-node-env] runnable CLI written to ${relativePath(root, cliPath).replace(/\\/g, "/")}`,
+        );
+      },
     },
 
     applyToEnvironment(environment) {
@@ -833,18 +1025,11 @@ export function node(opts: PluginOptions): Plugin {
 
           return getDevCode(entryPath, entryId, serverType, opts);
         } else if (id === resolvedVirtualServerId) {
-          // In framework mode the CLI serves the framework's own server build
-          // (opt-in). In backend mode it serves this plugin's entry.
-          if (!backendMode && frameworkServerBuild === undefined) {
-            throw new Error(
-              `The runnable CLI was requested in framework mode, but no server build was ` +
-                `found for the "${environmentName}" environment. Set ` +
-                `{ outputRunnableCli: true } only when that build default-exports ` +
-                `\`{ fetch }\` (or a bare handler for serverType: "node").`,
-            );
-          }
-
-          return serverCliCode(serverType, frameworkServerBuild ?? virtualModuleId);
+          // Backend mode: the CLI is a build input of this plugin's own build
+          // and serves its entry module. Framework mode does not build this
+          // module at all — its CLI is written by the writeBundle hook and
+          // serves the framework's own build output (or an adapter around it).
+          return serverCliCode(serverType, virtualModuleId, cliStatic);
         }
       },
     },
