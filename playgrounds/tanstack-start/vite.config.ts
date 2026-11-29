@@ -1,22 +1,19 @@
 import { defineConfig, lazyPlugins } from "vite-plus";
-import { devtools } from "@tanstack/devtools-vite";
-
-import { tanstackStart } from "@tanstack/react-start/plugin/vite";
-
-import viteReact from "@vitejs/plugin-react";
-import tailwindcss from "@tailwindcss/vite";
-
-import { node } from "@ktrain5369/vite-plugin-node-env";
 
 const config = defineConfig({
   resolve: { tsconfigPaths: true },
   plugins: lazyPlugins(() => [
-    devtools(),
-    node({ environment: "ssr", outputRunnableCli: true }),
-    tailwindcss(),
-    tanstackStart(),
-    viteReact(),
+    import("@tanstack/devtools-vite").then(({ devtools }) => devtools()),
+    import("@ktrain5369/vite-plugin-node-env").then(({ node }) =>
+      node({ environment: "ssr", outputRunnableCli: true }),
+    ),
+    import("@tailwindcss/vite").then(({ default: tailwindcss }) => tailwindcss()),
+    import("@tanstack/react-start/plugin/vite").then(({ tanstackStart }) => tanstackStart()),
+    import("@vitejs/plugin-react").then(({ default: viteReact }) => viteReact()),
   ]),
+  test: {
+    include: ["tests/*.test.ts"],
+  },
 });
 
 export default config;

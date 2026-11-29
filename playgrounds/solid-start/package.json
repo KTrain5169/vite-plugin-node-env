@@ -17,6 +17,7 @@
   },
   "devDependencies": {
     "@ktrain5369/vite-plugin-node-env": "workspace:^",
+    "@types/node": "catalog:",
     "vite": "catalog:",
     "vite-plus": "catalog:"
   }

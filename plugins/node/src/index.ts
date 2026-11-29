@@ -127,7 +127,7 @@ function assertSrvxIsResolvable(root: string, reasons: string[]): void {
   );
 }
 
-function getBuildCode(entryPath: string, serverType: string) {
+export function getBuildCode(entryPath: string, serverType: string): string {
   if (serverType === "node") {
     return `
 import { toFetchHandler } from 'srvx/node'
@@ -259,14 +259,18 @@ function describeValue(value: unknown): string {
  * Client-build discovery for the runnable CLI's static middleware, computed
  * from the resolved config at build time.
  */
-interface CliStaticOptions {
+export interface CliStaticOptions {
   /** Path of the client build output, relative to the emitted CLI file. */
   clientDir: string;
   /** The resolved `base` asset URLs are served under. */
   base: string;
 }
 
-function serverCliCode(serverType: string, importSource: string, staticOptions?: CliStaticOptions) {
+export function serverCliCode(
+  serverType: string,
+  importSource: string,
+  staticOptions?: CliStaticOptions,
+) {
   return `#!/usr/bin/env node
 
 import entry from ${JSON.stringify(importSource)}
@@ -427,7 +431,12 @@ process.once('SIGTERM', termHandler);
 `;
 }
 
-function getDevCode(entryPath: string, entryId: string, serverType: string, _opts: PluginOptions) {
+export function getDevCode(
+  entryPath: string,
+  entryId: string,
+  serverType: string,
+  _opts: PluginOptions,
+): string {
   const isNode = serverType === "node";
 
   return `
@@ -502,7 +511,10 @@ async function validateEntryShape(
  * Finds the server build a framework registered for an environment, so the
  * runnable CLI can import it instead of this plugin's own entry.
  */
-function findFrameworkServerBuild(input: EnvironmentBuildInput, root: string): string | undefined {
+export function findFrameworkServerBuild(
+  input: EnvironmentBuildInput,
+  root: string,
+): string | undefined {
   if (typeof input === "string") {
     return normalizeServerBuildId(input, root);
   }
@@ -528,7 +540,7 @@ function findFrameworkServerBuild(input: EnvironmentBuildInput, root: string): s
 /**
  * Prepares a framework's build id for import from the generated CLI.
  */
-function normalizeServerBuildId(id: string, root: string): string {
+export function normalizeServerBuildId(id: string, root: string): string {
   const withoutNull = id.replace(/^\0/, "");
 
   if (isAbsolute(withoutNull)) {
@@ -623,11 +635,24 @@ export function node(opts: PluginOptions): Plugin {
     rolldownInputs.cli = virtualServerId;
   }
 
+  // A test runner (vitest boots a Vite dev server to build its transform
+  // pipeline) must not get the worker runtime: the worker eagerly imports the
+  // user's entry through the runner's transform pipeline, and vitest forces
+  // `resolve.noExternal = true` there — so CommonJS dependencies come back
+  // ssr-transformed and crash the evaluator instead of being externalized
+  // the way a real `vp dev` session does. Dev behavior is validated
+  // manually (see the repo's AGENTS.md); tests exercise built artifacts.
+  const isTestRunner = process.env.VITEST !== undefined;
+
   const createDevEnvironmentFn = (
     name: string,
     config: ResolvedConfig,
     context: CreateDevEnvironmentContext,
   ): DevEnvironment => {
+    if (isTestRunner) {
+      return createRunnableDevEnvironment(name, config, { ...context, hot: true });
+    }
+
     const host = createNodeEnvironment(name, config, context, {
       mode: backendMode ? "backend" : "runtime",
     });
@@ -716,7 +741,17 @@ export function node(opts: PluginOptions): Plugin {
      * virtual modules.
      */
     async buildStart() {
-      if (!backendMode || devOnly || opts.entry === undefined || fullConfig === undefined) {
+      // Build-time validation only. `buildStart` also fires when a dev
+      // server (or a vitest instance, which boots a dev server) starts, and
+      // evaluating the user's entry in-process there both duplicates the
+      // worker's own evaluation and can crash on CJS dependencies.
+      if (
+        command !== "build" ||
+        !backendMode ||
+        devOnly ||
+        opts.entry === undefined ||
+        fullConfig === undefined
+      ) {
         return;
       }
 
@@ -1036,8 +1071,10 @@ export function node(opts: PluginOptions): Plugin {
 
     configureServer(server) {
       // Without this plugin's dev runtime the environment — and with it every
-      // dev request — is owned by another plugin. There is nothing to wire up.
-      if (!providesDevRuntime) {
+      // dev request — is owned by another plugin. There is nothing to wire
+      // up. The same applies under a test runner, which gets a plain
+      // environment above.
+      if (!providesDevRuntime || isTestRunner) {
         return;
       }
 

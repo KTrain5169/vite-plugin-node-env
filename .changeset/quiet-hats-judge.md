@@ -37,3 +37,13 @@ Framework integration hardening and a build-time-only runnable CLI.
   Connect middleware and ends the response itself, bypassing Express's 404
   finalhandler. The plugin now passes a two-argument wrapper, matching
   `http.createServer(handler)` semantics.
+- Run the build-time entry shape check only during builds. `buildStart` also
+  fires when a dev server (or a vitest instance, which boots one) starts;
+  evaluating the user's entry in-process there duplicates the worker's
+  evaluation and can crash on CommonJS dependencies.
+- Skip the dev runtime under test runners (`process.env.VITEST`): a vitest
+  session boots a Vite dev server with `resolve.noExternal = true`, so the
+  worker's eager entry import would receive ssr-transformed CommonJS
+  dependencies and crash instead of externalizing them like a real
+  `vp dev` session. Under vitest the environment is a plain runnable one;
+  dev behavior remains a manual check (see the repo's AGENTS.md).

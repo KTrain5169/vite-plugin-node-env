@@ -1,0 +1,193 @@
+import { afterEach, describe, expect, it } from "vite-plus/test";
+import { createPeerPool } from "./utils.ts";
+
+const pool = createPeerPool();
+
+afterEach(() => {
+  pool.disposeAll();
+});
+
+describe("RpcPeer", () => {
+  it("runs module imports and function calls across the boundary", async () => {
+    const { main, worker } = pool.create();
+
+    worker.onImport = async () => ({
+      add: (a: number, b: number) => a + b,
+    });
+
+    // Hydrated stubs always resolve through the RPC round trip, so their
+    // observable type is a Promise even when the worker-side function runs
+    // synchronously.
+    const mod = await main.importModule<{
+      add: (a: number, b: number) => Promise<number>;
+    }>("virtual:mod");
+
+    expect(await mod.add(20, 22)).toBe(42);
+  });
+
+  it("passes functions from this side to callable references on the other side", async () => {
+    const { main, worker } = pool.create();
+
+    worker.onImport = async () => ({
+      apply: (fn: (n: number) => number) => fn(41),
+    });
+
+    const mod = await main.importModule<{
+      apply: (fn: (n: number) => number) => Promise<number>;
+    }>("m");
+
+    // `apply` runs in the worker peer's context; the argument crosses back
+    // here as a callable reference.
+    expect(await mod.apply((n) => n + 1)).toBe(42);
+  });
+
+  it("keeps registered symbol identity across the boundary", async () => {
+    const { main, worker } = pool.create();
+
+    worker.onImport = async () => ({
+      reactElement: Symbol.for("react.transitional.element"),
+    });
+
+    const mod = await main.importModule<{ reactElement: symbol }>("m");
+
+    expect(mod.reactElement).toBe(Symbol.for("react.transitional.element"));
+  });
+
+  it("round-trips anonymous symbols by description", async () => {
+    const { main, worker } = pool.create();
+
+    worker.onImport = async () => ({
+      marker: Symbol("test-marker"),
+    });
+
+    const mod = await main.importModule<{ marker: symbol }>("m");
+
+    expect(typeof mod.marker).toBe("symbol");
+    expect(mod.marker.description).toBe("test-marker");
+  });
+
+  it("crosses Headers as a marker and rebuilds them (Node's clone rejects Headers)", async () => {
+    expect(() => structuredClone(new Headers({ a: "1" }))).toThrow();
+
+    const { main, worker } = pool.create();
+
+    worker.onImport = async () => ({
+      headers: new Headers([
+        ["a", "1"],
+        ["b", "2"],
+      ]),
+    });
+
+    const mod = await main.importModule<{ headers: Headers }>("m");
+
+    expect(mod.headers).toBeInstanceOf(Headers);
+    expect(mod.headers.get("a")).toBe("1");
+    expect(mod.headers.get("b")).toBe("2");
+  });
+
+  it("transfers streams in both directions instead of draining them", async () => {
+    const { main, worker } = pool.create();
+
+    worker.onImport = async () => ({
+      read: async (stream: ReadableStream) => {
+        const reader = stream.getReader();
+        const first = await reader.read();
+
+        return first.value !== undefined ? new TextDecoder().decode(first.value) : null;
+      },
+      stream: new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("from-worker"));
+          controller.close();
+        },
+      }),
+    });
+
+    const mod = await main.importModule<{
+      read: (stream: ReadableStream) => Promise<string | null>;
+      stream: ReadableStream;
+    }>("m");
+
+    // main -> worker
+    const outgoing = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("from-main"));
+        controller.close();
+      },
+    });
+
+    expect(await mod.read(outgoing)).toBe("from-main");
+
+    // worker -> main
+    const reader = mod.stream.getReader();
+    const chunk = await reader.read();
+
+    expect(chunk.value && new TextDecoder().decode(chunk.value)).toBe("from-worker");
+  });
+
+  it("serializes requests and responses with buffered bodies", async () => {
+    const { main, worker } = pool.create();
+
+    worker.onImport = async () => ({
+      echo: async (request: Request) => new Response(await request.text(), { status: 201 }),
+    });
+
+    const mod = await main.importModule<{ echo: (request: Request) => Promise<Response> }>("m");
+
+    const res = await mod.echo(
+      new Request("http://localhost/echo", { method: "POST", body: "ping" }),
+    );
+
+    expect(res.status).toBe(201);
+    expect(await res.text()).toBe("ping");
+  });
+
+  it("rejects circular values with the plugin's explanation", async () => {
+    const { main, worker } = pool.create();
+
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+
+    worker.onImport = async () => ({
+      circular,
+    });
+
+    const mod = main.importModule<Record<string, unknown>>("m");
+
+    await expect(mod).rejects.toThrow(/circular value cannot cross the worker boundary/);
+  });
+
+  it("wraps uncloneable payloads in an actionable TypeError", async () => {
+    const { main, worker } = pool.create();
+
+    worker.onImport = async () => ({
+      // A function held inside a Map is the documented limitation: the Map is
+      // passed through raw and postMessage rejects it.
+      roundTrip: (value: unknown) => value,
+    });
+
+    const mod = await main.importModule<{ roundTrip: (value: unknown) => unknown }>("m");
+
+    const fnInMap = new Map([["cb", () => {}]]);
+
+    await expect(mod.roundTrip(fnInMap)).rejects.toThrow(
+      /could not send a call request across the worker boundary/,
+    );
+  });
+
+  it("rejects in-flight requests when destroyed", async () => {
+    const { main, worker } = pool.create();
+
+    worker.onImport = async () => {
+      await new Promise(() => {});
+
+      return {};
+    };
+
+    const pending = main.importModule("m");
+
+    main.destroy(new Error("worker died"));
+
+    await expect(pending).rejects.toThrow(/worker died/);
+  });
+});

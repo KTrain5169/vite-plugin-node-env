@@ -8,18 +8,26 @@
 - [ ] More verbose logging & flags in srvx?
 - [ ] Mixed client & server handling
 - [x] Framework-as-Vite-plugin integrations
-- [ ] Tests
+- [x] Tests
+
+See AGENTS.md "Testing" for what the automated suite (`vpr -r build &&
+vpr -r test`) covers and the manual dev-server checklist it does not.
 
 ## Known issues
 
 - [ ] Build-time entry shape check silently skips entries that import CSS
       (`Failed to load url ./style.css`). Standalone probes resolve fine with
       `configFile: false`, so the real config is re-entering the user plugin chain.
-- [ ] SolidStart's own `vp preview` expects `dist/server/entry-server.js`, a
-      filename its environments build does not emit (it produces
-      `dist/server/index.js`). Framework-independent — their preview plugin
-      assumes their legacy build naming. Production runs via the emitted
-      `dist/server/cli.js` instead.
+
+## Resolved: SolidStart preview (2026-11)
+
+SolidStart's `vp preview` previously failed with "Could not find the
+SolidStart server entry" because the CLI input injection renamed their build
+entry: their preview plugin imports `dist/server/entry-server.js`, and adding
+a second input turned theirs into `index`. With the CLI emitted via
+`writeBundle` (build input untouched), their natural entry name survives and
+their preview works. Covered by the solid-start CLI structure test, which
+asserts the CLI imports `./entry-server.js` by name.
 
 ## Resolved: empty 200 on unmatched Node routes (2026-11)
 

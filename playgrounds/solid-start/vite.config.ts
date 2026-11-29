@@ -1,10 +1,13 @@
-import { defineConfig } from "vite-plus";
-
-import { solidStart } from "@solidjs/start/config";
-import { lazyPlugins } from "vite-plus";
-
-import { node } from "@ktrain5369/vite-plugin-node-env";
+import { defineConfig, lazyPlugins } from "vite-plus";
 
 export default defineConfig({
-  plugins: lazyPlugins(() => [node({ environment: "ssr", outputRunnableCli: true }), solidStart()]),
+  plugins: lazyPlugins(() => [
+    import("@ktrain5369/vite-plugin-node-env").then(({ node }) =>
+      node({ environment: "ssr", outputRunnableCli: true }),
+    ),
+    import("@solidjs/start/config").then(({ solidStart }) => solidStart()),
+  ]),
+  test: {
+    include: ["tests/*.test.ts"],
+  },
 });

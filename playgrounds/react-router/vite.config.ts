@@ -1,14 +1,16 @@
-import { reactRouter } from "@react-router/dev/vite";
-import { defineConfig, type PluginOption } from "vite-plus";
-
-import { node } from "@ktrain5369/vite-plugin-node-env";
+import { defineConfig, lazyPlugins } from "vite-plus";
 
 export default defineConfig({
-  plugins: [
-    node({ environment: "ssr", devRuntime: false, outputRunnableCli: "app/cli-entry.ts" }),
-    reactRouter(),
-  ] as PluginOption[],
+  plugins: lazyPlugins(() => [
+    import("@ktrain5369/vite-plugin-node-env").then(({ node }) =>
+      node({ environment: "ssr", devRuntime: false, outputRunnableCli: "app/cli-entry.ts" }),
+    ),
+    import("@react-router/dev/vite").then(({ reactRouter }) => reactRouter()),
+  ]),
   resolve: {
     tsconfigPaths: true,
+  },
+  test: {
+    include: ["tests/*.test.ts"],
   },
 });

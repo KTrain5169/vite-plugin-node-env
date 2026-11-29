@@ -21,3 +21,4 @@ jobs:
           run-install: true
       - run: vp check
       - run: vpr -r build
+      - run: vp test

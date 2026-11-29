@@ -1,11 +1,15 @@
-import { defineConfig } from "vite-plus";
-import { node } from "@ktrain5369/vite-plugin-node-env";
+import { defineConfig, lazyPlugins } from "vite-plus";
 
 export default defineConfig({
-  plugins: [
-    node({
-      entry: "src/index.ts",
-      outputRunnableCli: true,
-    }),
-  ],
+  plugins: lazyPlugins(() => [
+    import("@ktrain5369/vite-plugin-node-env").then((nodeEnv) =>
+      nodeEnv.node({
+        entry: "src/index.ts",
+        outputRunnableCli: true,
+      }),
+    ),
+  ]),
+  test: {
+    include: ["tests/*.test.ts"],
+  },
 });
