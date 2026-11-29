@@ -90,7 +90,9 @@ describe("normalizeServerBuildId", () => {
   });
 
   it("keeps absolute paths as-is", () => {
-    expect(normalizeServerBuildId("C:\\app\\entry.ts", "/root")).toBe("C:\\app\\entry.ts");
+    const absolute = resolve("test-root", "app", "entry.ts");
+
+    expect(normalizeServerBuildId(absolute, resolve("root"))).toBe(absolute);
   });
 
   it("resolves relative ids against the root", () => {
