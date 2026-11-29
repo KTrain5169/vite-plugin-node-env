@@ -16,12 +16,6 @@ export default defineConfig({
     // Root-level test workspace: every suite is a project with its own
     // package root, so a single `vp test` (from here, after `vpr -r build`)
     // runs everything, and `vp test --project <name>` runs one package.
-    //
-    // The projects carry deliberately bare inline configs. Playground
-    // tests exercise built artifacts as real processes, and letting vitest
-    // load a playground's vite.config.ts instead would boot its dev runtime
-    // — workers, eager entry imports, request middleware — which at best
-    // wastes a test run and at worst crashes on CommonJS dependencies.
     projects: [
       {
         test: {
