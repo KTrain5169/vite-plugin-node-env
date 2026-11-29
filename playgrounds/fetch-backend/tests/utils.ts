@@ -42,7 +42,11 @@ export async function waitForServer(url: string, timeoutMs: number): Promise<Res
 
   while (Date.now() < deadline) {
     try {
-      const response = await fetch(url);
+      // Bound each attempt by the remaining deadline: a connection that
+      // accepts but stalls before headers must not outlive it.
+      const response = await fetch(url, {
+        signal: AbortSignal.timeout(Math.max(250, deadline - Date.now())),
+      });
 
       if (response.status > 0) {
         return response;

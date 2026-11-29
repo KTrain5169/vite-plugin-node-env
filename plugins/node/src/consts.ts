@@ -1,5 +1,7 @@
 import type { WebSocketServer } from "vite";
 
+export type ServerType = "web" | "node";
+
 export interface PluginOptions {
   /**
    * Entry module for the backend. Must default-export a fetch-style handler
@@ -14,7 +16,7 @@ export interface PluginOptions {
    */
   entry?: string;
   environment?: string;
-  serverType?: "node" | "web";
+  serverType?: ServerType;
   external?: string[];
   /**
    * Emit a runnable Node CLI next to the environment's build output that

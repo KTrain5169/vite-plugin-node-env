@@ -1,32 +1,16 @@
-# SolidStart
+# solid-start
 
-Everything you need to build a Solid project, powered by [`solid-start`](https://start.solidjs.com);
+SolidStart v2 framework playground.
 
-## Creating a project
+## Notes
 
-```bash
-# create a new project in the current directory
-npm init solid@latest
+This playground will be migrated to Solid v2 soon, just using SolidStart as a "works for sure" base.
 
-# create a new project in my-app
-npm init solid@latest my-app
-```
+## Manual verification
 
-## Developing
+Dev-server behavior is not covered by the automated suite (see the repo AGENTS.md).
+Boot `npx vp dev --port <p> --strictPort` and check actual response bodies:
 
-Once you've created a project and installed dependencies with `npm install` (or `pnpm install` or `yarn`), start a development server:
+- `/` → 200 with SSR HTML
 
-```bash
-npm run dev
-
-# or start the server and open the app in a new browser tab
-npm run dev -- --open
-```
-
-## Building
-
-Solid apps are built with Nitro _presets_, which optimise your project for deployment to different environments.
-
-By default, `npm run build` will generate a Node app under `.output` that you can run with `npm start`. To use a different preset, set it on the `nitro()` plugin in your `vite.config.ts`.
-
-## This project was created with the [Solid CLI](https://github.com/solidjs-community/solid-cli)
+Kill stray `node.exe` dev servers before booting.

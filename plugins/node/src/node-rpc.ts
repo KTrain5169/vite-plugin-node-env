@@ -318,6 +318,18 @@ export class RpcPeer {
     const id = ++this.nextRequestId;
 
     return new Promise<unknown>((resolve, reject) => {
+      // Reject before registering: after a close()/destroy() no new request
+      // may park itself in `pending`, where nothing would ever settle it.
+      if (this.closed) {
+        reject(
+          new TypeError(
+            `vite-plugin-node-env: could not send a ${message.type} request, the RPC channel is closed`,
+          ),
+        );
+
+        return;
+      }
+
       this.pending.set(id, { resolve, reject });
 
       const payload = { ...message, from: this.side, id } as RpcMessage;

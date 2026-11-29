@@ -4,14 +4,13 @@
   "scripts": {
     "dev": "vp dev",
     "build": "vp build",
-    "start": "node .output/server/index.mjs",
+    "start": "node dist/server/cli.js",
     "preview": "vp preview"
   },
   "dependencies": {
     "@solidjs/meta": "^0.29.4",
     "@solidjs/router": "^1.0.0",
     "@solidjs/start": "^2.0.0",
-    "nitro": "^3.0.260610-beta",
     "solid-js": "^1.9.14",
     "srvx": "^1.0.5"
   },

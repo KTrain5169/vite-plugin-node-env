@@ -132,6 +132,7 @@ export interface TestPlugin {
     env: Record<string, unknown>,
   ) => Record<string, any>;
   configResolved: (resolved: ResolvedConfigStub) => void;
+  buildStart: () => Promise<void>;
   writeBundle: {
     handler: (
       this: { environment?: { name?: string } },

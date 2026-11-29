@@ -178,7 +178,17 @@ describe("RpcPeer", () => {
   it("rejects in-flight requests when destroyed", async () => {
     const { main, worker } = pool.create();
 
+    // Signal when the import request has actually reached the worker.
+    // Destroying before that would race the ready handshake and reject via
+    // `ready` instead of exercising the pending-request rejection path.
+    let importArrived!: () => void;
+    const arrived = new Promise<void>((resolve) => {
+      importArrived = resolve;
+    });
+
     worker.onImport = async () => {
+      importArrived();
+
       await new Promise(() => {});
 
       return {};
@@ -186,8 +196,26 @@ describe("RpcPeer", () => {
 
     const pending = main.importModule("m");
 
+    await arrived;
+
     main.destroy(new Error("worker died"));
 
     await expect(pending).rejects.toThrow(/worker died/);
+  });
+
+  it("rejects calls made after the peer is closed", async () => {
+    const { main, worker } = pool.create();
+
+    worker.onImport = async () => ({
+      ping: () => "pong",
+    });
+
+    const mod = await main.importModule<{ ping: () => Promise<string> }>("m");
+
+    main.close();
+
+    // A stub captured before closing must not park an unsettled request in
+    // `pending`: the channel guard rejects it outright.
+    await expect(mod.ping()).rejects.toThrow(/RPC channel is closed/);
   });
 });

@@ -23,7 +23,11 @@ describe("serverCliCode", () => {
   });
 
   it("serves entry.fetch for web handlers and the entry itself for node handlers", () => {
-    expect(serverCliCode("web", "./s.js")).toContain("const fetch = entry.fetch");
+    // The web form calls through the entry object so method-style adapters
+    // keep their receiver (`this`): a detached `entry.fetch` would lose it.
+    expect(serverCliCode("web", "./s.js")).toContain(
+      "const fetch = (request) => entry.fetch(request)",
+    );
     expect(serverCliCode("node", "./s.js")).toContain("const fetch = entry");
   });
 

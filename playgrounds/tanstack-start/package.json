@@ -10,7 +10,6 @@
     "generate-routes": "tsr generate",
     "build": "vp build",
     "preview": "vp preview",
-    "deploy": "pnpm run build && wrangler deploy",
     "prepare": "vpr generate-routes"
   },
   "dependencies": {
@@ -25,7 +24,6 @@
     "tailwindcss": "^4.1.18"
   },
   "devDependencies": {
-    "@cloudflare/vite-plugin": "^1.26.0",
     "@ktrain5369/vite-plugin-node-env": "workspace:^",
     "@tailwindcss/typography": "^0.5.16",
     "@tanstack/devtools-vite": "^0.8.5",
@@ -36,8 +34,7 @@
     "@vitejs/plugin-react": "^6.0.1",
     "typescript": "catalog:",
     "vite": "catalog:",
-    "vite-plus": "catalog:",
-    "wrangler": "^4.70.0"
+    "vite-plus": "catalog:"
   },
   "intent": {
     "skills": [

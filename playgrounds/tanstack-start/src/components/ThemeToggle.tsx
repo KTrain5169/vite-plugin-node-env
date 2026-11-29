@@ -7,9 +7,14 @@ function getInitialMode(): ThemeMode {
     return "auto";
   }
 
-  const stored = window.localStorage.getItem("theme");
-  if (stored === "light" || stored === "dark" || stored === "auto") {
-    return stored;
+  try {
+    const stored = window.localStorage.getItem("theme");
+    if (stored === "light" || stored === "dark" || stored === "auto") {
+      return stored;
+    }
+  } catch {
+    // Storage can be unavailable (blocked by policy, SecurityError); fall
+    // back to the system-following mode.
   }
 
   return "auto";
@@ -58,7 +63,13 @@ export default function ThemeToggle() {
     const nextMode: ThemeMode = mode === "light" ? "dark" : mode === "dark" ? "auto" : "light";
     setMode(nextMode);
     applyThemeMode(nextMode);
-    window.localStorage.setItem("theme", nextMode);
+
+    try {
+      window.localStorage.setItem("theme", nextMode);
+    } catch {
+      // A failed write must not discard the selected mode: it stays in
+      // state for this session.
+    }
   }
 
   const label =

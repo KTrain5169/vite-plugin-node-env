@@ -23,6 +23,7 @@ import {
   resolvedVirtualModuleId,
   virtualServerId,
   resolvedVirtualServerId,
+  type ServerType,
 } from "./consts.ts";
 import { createNodeEnvironment, serializeRequest } from "./server.ts";
 import { createNodeRuntime, type NodeRpcHost } from "./node-runtime.ts";
@@ -127,7 +128,7 @@ function assertSrvxIsResolvable(root: string, reasons: string[]): void {
   );
 }
 
-export function getBuildCode(entryPath: string, serverType: string): string {
+export function getBuildCode(entryPath: string, serverType: ServerType): string {
   if (serverType === "node") {
     return `
 import { toFetchHandler } from 'srvx/node'
@@ -154,33 +155,46 @@ export { default } from ${JSON.stringify(entryPath)}
 async function validateServerEntry(
   config: ResolvedConfig,
   entryId: string,
-  serverType: string,
+  serverType: ServerType,
   entryDescription: string,
 ): Promise<void> {
-  const probeName = "__vite_plugin_node_env_probe";
-
   // The environment must exist in the config to be constructed, but it is
   // removed again below so the builder never sees (and never builds) it.
   // `moduleRunnerTransform` is what Vite's own `runnerImport` sets up, and is
-  // required for the runner to evaluate the module at all.
+  // required for the runner to evaluate the module at all. The name is
+  // selected to be unused: a user may legitimately have defined this
+  // environment, and the probe must never clobber it.
   const environments = config.environments as unknown as Record<string, unknown>;
+
+  let probeName = "__vite_plugin_node_env_probe";
+
+  for (let suffix = 2; probeName in environments; suffix++) {
+    probeName = `__vite_plugin_node_env_probe_${suffix}`;
+  }
 
   environments[probeName] = {
     consumer: "server",
     dev: { moduleRunnerTransform: true },
   };
 
-  const environment = createRunnableDevEnvironment(probeName, config);
-
   let module: Record<string, unknown> | undefined;
 
   try {
-    await environment.init();
+    const environment = createRunnableDevEnvironment(probeName, config);
 
-    module = (await environment.runner.import(entryId)) as Record<string, unknown>;
+    try {
+      await environment.init();
+
+      module = (await environment.runner.import(entryId)) as Record<string, unknown>;
+    } finally {
+      // Close before the surrounding handlers run: the finally below still
+      // removes the key if this throws.
+      await environment.close();
+    }
   } catch (error) {
     // Inconclusive, not a failure: some entries cannot be evaluated outside a
-    // real request context. Skip the check rather than break a valid build.
+    // real request context (or the probe environment could not be created).
+    // Skip the check rather than break a valid build.
     config.logger.warn(
       `[vite-plugin-node-env] Skipped the build-time shape check for ${entryDescription}: ` +
         `${(error as Error).message.split("\n")[0]}`,
@@ -188,7 +202,8 @@ async function validateServerEntry(
 
     return;
   } finally {
-    await environment.close();
+    // Always restore the user's configuration: the probe key is this
+    // plugin's own and must never survive this function, whatever failed.
     delete environments[probeName];
   }
 
@@ -267,7 +282,7 @@ export interface CliStaticOptions {
 }
 
 export function serverCliCode(
-  serverType: string,
+  serverType: ServerType,
   importSource: string,
   staticOptions?: CliStaticOptions,
 ) {
@@ -275,7 +290,7 @@ export function serverCliCode(
 
 import entry from ${JSON.stringify(importSource)}
 
-const fetch = ${serverType === "node" ? "entry" : "entry.fetch"}
+const fetch = ${serverType === "node" ? "entry" : "(request) => entry.fetch(request)"}
 
 import { parseArgs } from "node:util";
 import { serve } from "srvx";
@@ -434,7 +449,7 @@ process.once('SIGTERM', termHandler);
 export function getDevCode(
   entryPath: string,
   entryId: string,
-  serverType: string,
+  serverType: ServerType,
   _opts: PluginOptions,
 ): string {
   const isNode = serverType === "node";
@@ -488,7 +503,7 @@ export function fetch(request) {
  */
 async function validateEntryShape(
   entryId: string,
-  serverType: string,
+  serverType: ServerType,
   context: { getModuleInfo?: (id: string) => unknown },
 ): Promise<void> {
   const exportedBindings = (
