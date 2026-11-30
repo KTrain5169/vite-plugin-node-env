@@ -1,4 +1,5 @@
 import express from "express";
+import { defineNodeHandler } from "@ktrain5369/vite-plugin-node-env/helpers";
 
 const app = express();
 
@@ -7,4 +8,4 @@ app.get("/", (_req, res) => {
   res.end("It works!");
 });
 
-export default app;
+export default defineNodeHandler(app);
