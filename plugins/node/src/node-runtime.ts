@@ -99,9 +99,10 @@ export function createNodeRuntime(options: NodeRuntimeOptions): NodeRuntimeHost 
   worker.on("error", workerFailed);
 
   worker.on("exit", (code) => {
-    if (code !== 0) {
-      workerFailed(new Error(`Backend worker exited with code ${code}`));
-    }
+    // Any exit settles in-flight work: a worker that is gone can never
+    // answer, and a zero exit code is not proof of a clean drain — pending
+    // requests would otherwise hang forever.
+    workerFailed(new Error(`Backend worker exited with code ${code}`));
   });
 
   const runtime: NodeRuntime = {
@@ -170,9 +171,10 @@ export function createNodeRpcRuntime(): NodeRpcHost {
   worker.on("error", workerFailed);
 
   worker.on("exit", (code) => {
-    if (code !== 0) {
-      workerFailed(new Error(`Backend worker exited with code ${code}`));
-    }
+    // Any exit settles the channel: a zero exit code is still a dead
+    // worker. After a graceful host close (peer closed before terminate)
+    // this is a no-op.
+    workerFailed(new Error(`Backend worker exited with code ${code}`));
   });
 
   return {
@@ -180,7 +182,9 @@ export function createNodeRpcRuntime(): NodeRpcHost {
     peer,
 
     async close() {
-      rpcServerPort.close();
+      // Close the peer before terminating: the 'exit' event terminate fires
+      // would otherwise reject in-flight calls as a worker failure.
+      peer.close();
       await worker.terminate();
     },
   };

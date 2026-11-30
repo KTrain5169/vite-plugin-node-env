@@ -71,6 +71,48 @@ describe("framework CLI emission (writeBundle)", () => {
     expect(cli).toContain('new URL("../client", import.meta.url)');
   });
 
+  it("refuses to bake a client dir that contains the server build", async () => {
+    // Serving the enclosing directory would also serve the server bundle
+    // as static files, before the framework handler applies its own
+    // controls.
+    const { logger, warnings } = makeLogger();
+
+    const plugin = asTestPlugin({ environment: "ssr", outputRunnableCli: true });
+
+    plugin.configResolved(
+      makeResolvedConfig(
+        {
+          client: { build: { outDir: "dist" } },
+          ssr: { build: { outDir: "dist/server" } },
+        },
+        logger,
+      ),
+    );
+
+    const outDir = makeTempDir();
+
+    outDirs.push(outDir);
+
+    await plugin.writeBundle.handler.call(
+      { environment: { name: "ssr" } },
+      { dir: outDir },
+      {
+        entry: {
+          type: "chunk",
+          isEntry: true,
+          fileName: "server.js",
+          facadeModuleId: "\0virtual:server",
+        },
+      },
+    );
+
+    const cli = readFileSync(`${outDir}/cli.js`, "utf8");
+
+    expect(cli).not.toContain("srvx/static");
+    expect(cli).not.toContain("clientDir");
+    expect(warnings.some((message) => /contains the server build output/.test(message))).toBe(true);
+  });
+
   it("picks the framework server build among multiple entries and warns when it cannot", async () => {
     const { logger, warnings } = makeLogger();
 

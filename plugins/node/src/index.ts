@@ -738,10 +738,26 @@ export function node(opts: PluginOptions): Plugin {
         if (clientOutDir !== undefined) {
           const relative = relativePath(serverOutDir, clientOutDir).replace(/\\/g, "/");
 
-          if (relative !== "" && !isAbsolute(relative)) {
+          // A client dir that encloses the server build would also serve the
+          // server bundle as static files, before the framework handler
+          // applies its own controls.
+          const toServer = relativePath(clientOutDir, serverOutDir).replace(/\\/g, "/");
+          const serverInsideClient =
+            toServer !== "" &&
+            toServer !== ".." &&
+            !toServer.startsWith("../") &&
+            !isAbsolute(toServer);
+
+          if (relative !== "" && !isAbsolute(relative) && !serverInsideClient) {
             // Resolved via import.meta.url at runtime, so the CLI works no
             // matter which directory it is launched from.
             cliStatic = { clientDir: relative, base: resolvedConfig.base };
+          } else if (serverInsideClient) {
+            logger.warn(
+              `[vite-plugin-node-env] The client build output (${clientOutDir}) contains the server build output (${serverOutDir}); ` +
+                `serving it would also expose the server bundle as static files, ` +
+                `so the runnable CLI will serve server responses only, without static assets.`,
+            );
           } else {
             logger.warn(
               `[vite-plugin-node-env] The client build output (${clientOutDir}) is not reachable ` +

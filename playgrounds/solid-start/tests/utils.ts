@@ -41,18 +41,23 @@ export async function waitForServer(url: string, timeoutMs: number): Promise<Res
   const deadline = Date.now() + timeoutMs;
 
   while (Date.now() < deadline) {
+    // Bound each attempt by the remaining deadline: a connection that
+    // accepts but stalls before headers must not outlive it. The timer is
+    // cleared once headers arrive, so it cannot abort the caller's body
+    // read after a successful response.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(250, deadline - Date.now()));
+
     try {
-      // Bound each attempt by the remaining deadline: a connection that
-      // accepts but stalls before headers must not outlive it.
-      const response = await fetch(url, {
-        signal: AbortSignal.timeout(Math.max(250, deadline - Date.now())),
-      });
+      const response = await fetch(url, { signal: controller.signal });
 
       if (response.status > 0) {
         return response;
       }
     } catch {
       // Not listening yet.
+    } finally {
+      clearTimeout(timer);
     }
 
     await new Promise((resolve) => setTimeout(resolve, 250));

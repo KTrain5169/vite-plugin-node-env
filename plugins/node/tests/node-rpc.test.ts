@@ -203,6 +203,87 @@ describe("RpcPeer", () => {
     await expect(pending).rejects.toThrow(/worker died/);
   });
 
+  it("settles in-flight requests on a graceful close", async () => {
+    const { main, worker } = pool.create();
+
+    let importArrived!: () => void;
+    const arrived = new Promise<void>((resolve) => {
+      importArrived = resolve;
+    });
+
+    worker.onImport = async () => {
+      importArrived();
+
+      await new Promise(() => {});
+
+      return {};
+    };
+
+    const pending = main.importModule("m");
+
+    await arrived;
+
+    // The graceful close must settle what is in flight itself: a later
+    // destroy() cannot, because `closed` is already set.
+    main.close();
+
+    await expect(pending).rejects.toThrow(/channel was closed while a request was in flight/);
+  });
+
+  it("settles in-flight requests when the other side closes the channel", async () => {
+    const { main, worker } = pool.create();
+
+    let importArrived!: () => void;
+    const arrived = new Promise<void>((resolve) => {
+      importArrived = resolve;
+    });
+
+    worker.onImport = async () => {
+      importArrived();
+
+      await new Promise(() => {});
+
+      return {};
+    };
+
+    const pending = main.importModule("m");
+
+    await arrived;
+
+    // The worker side vanishing surfaces as this port's close event.
+    worker.close();
+
+    await expect(pending).rejects.toThrow(/channel was closed by the other side/);
+  });
+
+  it("keeps the first settlement when destroy follows a close", async () => {
+    const { main, worker } = pool.create();
+
+    let importArrived!: () => void;
+    const arrived = new Promise<void>((resolve) => {
+      importArrived = resolve;
+    });
+
+    worker.onImport = async () => {
+      importArrived();
+
+      await new Promise(() => {});
+
+      return {};
+    };
+
+    const pending = main.importModule("m");
+
+    await arrived;
+
+    main.close();
+    main.destroy(new Error("worker died"));
+
+    // Settled once, by the close: the rejection carries the close's error,
+    // not the destroy's.
+    await expect(pending).rejects.toThrow(/channel was closed while a request was in flight/);
+  });
+
   it("rejects calls made after the peer is closed", async () => {
     const { main, worker } = pool.create();
 

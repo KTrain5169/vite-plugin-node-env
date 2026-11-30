@@ -226,6 +226,25 @@ export class RpcPeer {
     port.on("message", (message: RpcMessage) => {
       this.handle(message);
     });
+
+    // The other side closing the channel (worker exit, dev server shutdown)
+    // settles everything still in flight here. No-op after this side's own
+    // close()/destroy(): those set `closed` before calling `port.close()`,
+    // so the event they trigger cannot double-settle.
+    port.on("close", () => {
+      if (this.closed) {
+        return;
+      }
+
+      this.closed = true;
+
+      const error = new Error(
+        "vite-plugin-node-env: the worker RPC channel was closed by the other side",
+      );
+
+      this.rejectReady(error);
+      this.settlePending(error);
+    });
   }
 
   /**
@@ -260,12 +279,7 @@ export class RpcPeer {
     this.closed = true;
 
     this.rejectReady(error);
-
-    for (const { reject } of this.pending.values()) {
-      reject(error);
-    }
-
-    this.pending.clear();
+    this.settlePending(error);
 
     this.port.close();
   }
@@ -279,7 +293,23 @@ export class RpcPeer {
 
     this.resolveReady();
 
+    // The peer will never answer what is still in flight, and a later
+    // destroy() cannot settle it: `closed` is already set. Settle it here.
+    this.settlePending(
+      new Error(
+        "vite-plugin-node-env: the worker RPC channel was closed while a request was in flight",
+      ),
+    );
+
     this.port.close();
+  }
+
+  private settlePending(error: Error): void {
+    for (const { reject } of this.pending.values()) {
+      reject(error);
+    }
+
+    this.pending.clear();
   }
 
   /**
