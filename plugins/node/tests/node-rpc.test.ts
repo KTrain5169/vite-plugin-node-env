@@ -284,6 +284,57 @@ describe("RpcPeer", () => {
     await expect(pending).rejects.toThrow(/channel was closed while a request was in flight/);
   });
 
+  it.each(["close", "destroy", "remote close"] as const)(
+    "rejects a call still buffering its arguments on %s",
+    async (shutdown) => {
+      const { main, worker } = pool.create();
+
+      worker.onImport = async () => ({ echo: (response: Response) => response });
+      const mod = await main.importModule<{ echo: (response: Response) => Promise<Response> }>("m");
+
+      let startReading!: () => void;
+      const reading = new Promise<void>((resolve) => {
+        startReading = resolve;
+      });
+      let body!: ReadableStreamDefaultController<Uint8Array>;
+      const response = new Response(
+        new ReadableStream<Uint8Array>(
+          {
+            start(controller) {
+              body = controller;
+            },
+            pull() {
+              startReading();
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+      );
+
+      const rejected = expect(mod.echo(response)).rejects.toThrow(
+        new TypeError(
+          "vite-plugin-node-env: could not send a call request, the RPC channel is closed",
+        ),
+      );
+
+      // Wait for serialization to start and keep the body open until the call rejects.
+      await reading;
+      try {
+        if (shutdown === "close") {
+          main.close();
+        } else if (shutdown === "destroy") {
+          main.destroy(new Error("worker died"));
+        } else {
+          worker.close();
+        }
+
+        await rejected;
+      } finally {
+        body.close();
+      }
+    },
+  );
+
   it("rejects calls made after the peer is closed", async () => {
     const { main, worker } = pool.create();
 

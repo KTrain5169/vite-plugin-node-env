@@ -205,6 +205,7 @@ export class RpcPeer {
       reject: (error: Error) => void;
     }
   >();
+  private preparingCalls = new Set<(error: Error) => void>();
 
   private nextRefId = 0;
   private nextRequestId = 0;
@@ -305,6 +306,12 @@ export class RpcPeer {
   }
 
   private settlePending(error: Error): void {
+    for (const reject of this.preparingCalls) {
+      reject(this.closedChannelError("call"));
+    }
+
+    this.preparingCalls.clear();
+
     for (const { reject } of this.pending.values()) {
       reject(error);
     }
@@ -329,16 +336,44 @@ export class RpcPeer {
   async call(ref: number, args: unknown[]): Promise<unknown> {
     await this.ready;
 
-    const serializedArgs: unknown[] = [];
-    const transfer: Transferable[] = [];
-
-    for (const arg of args) {
-      serializedArgs.push(await this.serialize(arg, new Set(), transfer));
+    if (this.closed) {
+      throw this.closedChannelError("call");
     }
 
-    const value = await this.send({ type: "call", ref, args: serializedArgs }, transfer);
+    let rejectOnClose!: (error: Error) => void;
+    const closed = new Promise<never>((_, reject) => {
+      rejectOnClose = reject;
+      this.preparingCalls.add(reject);
+    });
+    const operation = (async () => {
+      const serializedArgs: unknown[] = [];
+      const transfer: Transferable[] = [];
 
-    return this.hydrate(value);
+      try {
+        for (const arg of args) {
+          serializedArgs.push(await this.serialize(arg, new Set(), transfer));
+
+          if (this.closed) {
+            throw this.closedChannelError("call");
+          }
+        }
+      } finally {
+        // Once sent, the pending request owns settlement and its close error.
+        this.preparingCalls.delete(rejectOnClose);
+      }
+
+      const value = await this.send({ type: "call", ref, args: serializedArgs }, transfer);
+
+      return this.hydrate(value);
+    })();
+
+    return Promise.race([operation, closed]);
+  }
+
+  private closedChannelError(type: RpcImportMessage["type"] | RpcCallMessage["type"]): TypeError {
+    return new TypeError(
+      `vite-plugin-node-env: could not send a ${type} request, the RPC channel is closed`,
+    );
   }
 
   private send(
@@ -351,11 +386,7 @@ export class RpcPeer {
       // Reject before registering: after a close()/destroy() no new request
       // may park itself in `pending`, where nothing would ever settle it.
       if (this.closed) {
-        reject(
-          new TypeError(
-            `vite-plugin-node-env: could not send a ${message.type} request, the RPC channel is closed`,
-          ),
-        );
+        reject(this.closedChannelError(message.type));
 
         return;
       }
