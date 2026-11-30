@@ -1,24 +1,29 @@
 catalog:
-  vite: npm:@voidzero-dev/vite-plus-core@0.3.3
-  vite-plus: 0.3.3
+  vite: npm:@voidzero-dev/vite-plus-core@8.3.8001
+  vite-plus: 1.8.0
+  # Single versions across the workspace. vite-plus-core takes these as peer
+  # dependencies, so divergent versions create separate .pnpm peer-hash copies
+  # of Vite; `isRunnableDevEnvironment` and friends are instanceof checks and
+  # then fail across copies. Everything must resolve one identical combination.
+  typescript: 7.0.2
+  "@types/node": 26.6.11
 overrides:
   vite@*: "catalog:"
-peerDependencyRules:
-  allowAny:
-    - vite
-  allowedVersions:
-    vite: "*"
+  # typescript is NOT overridden globally: attw and other tools vendor the
+  # classic TS API as a direct dependency, which the native typescript@7 lacks.
+  # Convergence of vite-plus-core's peers comes from every workspace package
+  # declaring `typescript: 'catalog:'` in devDependencies instead.
+  "@types/node": "catalog:"
+# Force a single physical copy of packages used as peer dependencies.
+#
+# Temporary: without this, `plugins/node` and each framework playground
+# resolved separate copies of Vite (different pnpm peer hashes). Because
+# `isRunnableDevEnvironment` is an `instanceof`, a plugin-created environment
+# was then invisible to the framework's dev middleware. TODO: fix properly.
+dedupePeerDependents: true
 packages:
   - playgrounds/*
   - plugins/*
-minimumReleaseAgeExclude:
-  - "@voidzero-dev/vite-plus-core@0.3.3"
-  - "@voidzero-dev/vite-plus-darwin-arm64@0.3.3"
-  - "@voidzero-dev/vite-plus-darwin-x64@0.3.3"
-  - "@voidzero-dev/vite-plus-linux-arm64-gnu@0.3.3"
-  - "@voidzero-dev/vite-plus-linux-arm64-musl@0.3.3"
-  - "@voidzero-dev/vite-plus-linux-x64-gnu@0.3.3"
-  - "@voidzero-dev/vite-plus-linux-x64-musl@0.3.3"
-  - "@voidzero-dev/vite-plus-win32-arm64-msvc@0.3.3"
-  - "@voidzero-dev/vite-plus-win32-x64-msvc@0.3.3"
-  - vite-plus@0.3.3
+allowBuilds:
+  esbuild: false
+  workerd: false

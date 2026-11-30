@@ -19,5 +19,6 @@ jobs:
           node-version-file: "./package.json"
           cache: true
           run-install: true
-      - run: vp check
       - run: vpr -r build
+      - run: vp check
+      - run: vp test

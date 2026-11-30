@@ -1,0 +1,23 @@
+{
+  "name": "solidstart",
+  "type": "module",
+  "scripts": {
+    "dev": "vp dev",
+    "build": "vp build",
+    "start": "node dist/server/cli.js",
+    "preview": "vp preview"
+  },
+  "dependencies": {
+    "@solidjs/meta": "^0.29.4",
+    "@solidjs/router": "^1.0.0",
+    "@solidjs/start": "^2.0.0",
+    "solid-js": "^1.9.14",
+    "srvx": "^1.0.5"
+  },
+  "devDependencies": {
+    "@ktrain5369/vite-plugin-node-env": "workspace:^",
+    "@types/node": "catalog:",
+    "vite": "catalog:",
+    "vite-plus": "catalog:"
+  }
+}

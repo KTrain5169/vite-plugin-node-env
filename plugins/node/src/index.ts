@@ -1,58 +1,185 @@
-import { isAbsolute, resolve as resolvePath } from "node:path";
-import { DevEnvironment, type Plugin, type Connect, type PreviewServer, type Logger } from "vite";
+import {
+  isAbsolute,
+  join as joinPath,
+  resolve as resolvePath,
+  relative as relativePath,
+} from "node:path";
+import { existsSync, writeFileSync } from "node:fs";
+import {
+  DevEnvironment,
+  createRunnableDevEnvironment,
+  type Plugin,
+  type Connect,
+  type PreviewServer,
+  type Logger,
+  type ResolvedConfig,
+} from "vite";
 import { exactRegex } from "@rolldown/pluginutils";
 import {
   type PluginOptions,
   type NodeRuntime,
+  type CreateDevEnvironmentContext,
   virtualModuleId,
   resolvedVirtualModuleId,
   virtualServerId,
   resolvedVirtualServerId,
+  type ServerType,
 } from "./consts.ts";
 import { createNodeEnvironment, serializeRequest } from "./server.ts";
-import { createNodeRuntime } from "./node-runtime.ts";
+import { createNodeRuntime, type NodeRpcHost } from "./node-runtime.ts";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 export interface FetchStandard {
   fetch(request: Request): Response | Promise<Response>;
 }
 
-function getBuildCode(entryPath: string, serverType: string, _opts: PluginOptions) {
+type EnvironmentBuildInput = string | string[] | Record<string, string> | undefined;
+
+/**
+ * Relaxed view of an environment's options, used to inspect (without
+ * depending on Vite's internal types) the slots a framework plugin may
+ * also configure: the dev runtime and the build entries.
+ */
+interface EnvironmentConfigLike {
+  build?: {
+    outDir?: string;
+    rolldownOptions?: { input?: EnvironmentBuildInput };
+    rollupOptions?: { input?: EnvironmentBuildInput };
+  };
+  dev?: {
+    createEnvironment?: unknown;
+  };
+}
+
+/**
+ * Relaxed view of a bundle entry, so the writeBundle handler does not
+ * depend on Rolldown's exact chunk types.
+ */
+interface PartialBundleEntry {
+  type: "chunk" | "asset";
+  isEntry?: boolean;
+  fileName: string;
+  facadeModuleId?: string;
+}
+
+function readEnvironmentConfig(
+  config: { environments?: Record<string, unknown> },
+  name: string,
+): EnvironmentConfigLike | undefined {
+  return config.environments?.[name] as EnvironmentConfigLike | undefined;
+}
+
+function getBuildInput(environment?: EnvironmentConfigLike): EnvironmentBuildInput {
+  return environment?.build?.rolldownOptions?.input ?? environment?.build?.rollupOptions?.input;
+}
+
+/**
+ * Returns the build input entries that conflict with the entries this
+ * plugin injects. Only keys this plugin actually contributes are considered:
+ * a framework's own entries (e.g. React Router's `entry`) coexist happily
+ * alongside ours and must not be reported.
+ *
+ * What matters is whether *our* entries survived the config merge, since
+ * same-name keys are silently replaced depending on plugin order.
+ */
+function findClobberedInputEntries(
+  input: EnvironmentBuildInput,
+  ours: Record<string, string>,
+): string[] {
+  // A non-record input cannot carry our keyed entries at all, so ours were
+  // necessarily dropped in favour of it.
+  if (typeof input === "string" || Array.isArray(input)) {
+    return Object.keys(ours);
+  }
+
+  if (input === undefined) {
+    return Object.keys(ours);
+  }
+
+  const clobbered: string[] = [];
+
+  for (const [key, value] of Object.entries(ours)) {
+    if (input[key] !== value) {
+      clobbered.push(key);
+    }
+  }
+
+  return clobbered;
+}
+
+/**
+ * The generated runnable CLI and the `node` build entry both import `srvx`.
+ * This function checks for `srvx` during the build so it's not a runtime error.
+ */
+function assertSrvxIsResolvable(root: string, reasons: string[]): void {
+  const candidates = [
+    resolvePath(root, "node_modules", "srvx"),
+    resolvePath(root, "node_modules", "srvx", "package.json"),
+  ];
+
+  if (candidates.some((candidate) => existsSync(candidate))) {
+    return;
+  }
+
+  throw new Error(
+    `[vite-plugin-node-env] "srvx" is not installed in ${resolvePath(root, "node_modules")}, ` +
+      `but this configuration generates code that imports it (${reasons.join("; ")}). ` +
+      `Install it alongside the plugin: \`npm install srvx\`.`,
+  );
+}
+
+export function getBuildCode(entryPath: string, serverType: ServerType): string {
   if (serverType === "node") {
     return `
 import { toFetchHandler } from 'srvx/node'
-import * as entry from ${JSON.stringify(entryPath)}
+import handler from ${JSON.stringify(entryPath)}
 
-export const handler = entry.default
-
-if (typeof handler !== 'function') {
-  throw new TypeError("default export is not callable")
-}
-
-export default toFetchHandler(handler)
+// srvx treats a handler with a third "next" argument as Connect-style
+// middleware and ends the response itself when the stack runs out, which
+// skips Express/connect's own 404 finalhandler (unmatched routes would
+// answer an empty 200). The two-argument wrapper matches what
+// http.createServer(handler) does, so the app installs its own finalhandler.
+export default toFetchHandler((req, res) => handler(req, res))
 `;
   }
 
   return `
-import * as entry from ${JSON.stringify(entryPath)}
-
-const fetch = entry.default?.fetch
-
-if (typeof fetch !== 'function') {
-  throw new TypeError("no fetch function exported")
-}
-
-export default {
-  fetch,
-}
+export { default } from ${JSON.stringify(entryPath)}
 `;
 }
 
-const serverCliCode = `
-import fetch from '${virtualModuleId}'
+/**
+ * Client-build discovery for the runnable CLI's static middleware, computed
+ * from the resolved config at build time.
+ */
+export interface CliStaticOptions {
+  /** Path of the client build output, relative to the emitted CLI file. */
+  clientDir: string;
+  /** The resolved `base` asset URLs are served under. */
+  base: string;
+}
+
+export function serverCliCode(
+  serverType: ServerType,
+  importSource: string,
+  staticOptions?: CliStaticOptions,
+) {
+  return `#!/usr/bin/env node
+
+import entry from ${JSON.stringify(importSource)}
+
+const fetch = ${serverType === "node" ? "entry" : "(request) => entry.fetch(request)"}
+
 import { parseArgs } from "node:util";
 import { serve } from "srvx";
-import { loggerMiddleware } from "srvx/log";
+import { loggerMiddleware } from "srvx/log";${
+    staticOptions
+      ? `
+import { fileURLToPath } from "node:url";
+import { existsSync } from "node:fs";
+import { staticMiddleware } from "srvx/static";`
+      : ""
+  }
 
 const args = parseArgs({
   options: {
@@ -144,11 +271,42 @@ const termHandler = async () => {
     await server.close()
 }
 
+const middleware = [loggerMiddleware()]
+
+${
+  staticOptions
+    ? `
+// Client build output baked in from the resolved config at build time. Falls
+// through to the handler when the directory is missing (e.g. a stale path
+// after moving the build output).
+const clientDir = fileURLToPath(new URL(${JSON.stringify(staticOptions.clientDir)}, import.meta.url))
+const serveClientFiles = existsSync(clientDir) ? staticMiddleware({ dir: clientDir }) : undefined
+
+if (serveClientFiles) {
+  middleware.push(
+    ${JSON.stringify(staticOptions.base)} === "/"
+      ? serveClientFiles
+      : (request, next) => {
+          const url = new URL(request.url)
+
+          if (url.pathname.startsWith(${JSON.stringify(staticOptions.base)})) {
+            url.pathname = url.pathname.slice(${JSON.stringify(staticOptions.base)}.length - 1) || "/"
+
+            return serveClientFiles(new Request(url, request), next)
+          }
+
+          return next()
+        },
+  )
+}
+`
+    : ""
+}
 console.log(\`🚀 Starting server...\`)
 
 const server = serve({
   fetch,
-  middleware: [loggerMiddleware()],
+  middleware,
   hostname: args.values.host,
   port,
   protocol: args.values.protocol,
@@ -164,8 +322,14 @@ await server.ready()
 process.once('SIGINT', termHandler);
 process.once('SIGTERM', termHandler);
 `;
+}
 
-function getDevCode(entryPath: string, entryId: string, serverType: string, _opts: PluginOptions) {
+export function getDevCode(
+  entryPath: string,
+  entryId: string,
+  serverType: ServerType,
+  _opts: PluginOptions,
+): string {
   const isNode = serverType === "node";
 
   return `
@@ -205,9 +369,84 @@ if (import.meta.hot) {
 }
 
 export function fetch(request) {
-  ${isNode ? "return fetchNodeHandler(current)" : "return current.fetch(request)"}
+  // Two-argument wrapper: see getBuildCode for why a bare Node handler must
+  // not be handed to srvx with its "next" argument visible.
+  ${isNode ? "return fetchNodeHandler((req, res) => current(req, res), request)" : "return current.fetch(request)"}
 }
 `;
+}
+
+/**
+ * Checks that the default export is in the expected shape.
+ */
+async function validateEntryShape(
+  entryId: string,
+  serverType: ServerType,
+  context: { getModuleInfo?: (id: string) => unknown },
+): Promise<void> {
+  const exportedBindings = (
+    context.getModuleInfo?.(entryId) as { exportedBindings?: Set<string> | null } | null | undefined
+  )?.exportedBindings;
+
+  if (!exportedBindings) {
+    return;
+  }
+
+  if (!exportedBindings.has("default")) {
+    throw new Error(
+      `Backend entry ${JSON.stringify(entryId)} has no default export. ` +
+        `It must ${serverType === "node" ? "default-export a Node request handler function" : 'default-export an object containing a fetch() function ("export default { fetch }")'}.`,
+    );
+  }
+}
+
+/**
+ * Finds the server build a framework registered for an environment, so the
+ * runnable CLI can import it instead of this plugin's own entry.
+ */
+export function findFrameworkServerBuild(
+  input: EnvironmentBuildInput,
+  root: string,
+): string | undefined {
+  if (typeof input === "string") {
+    return normalizeServerBuildId(input, root);
+  }
+
+  if (input === undefined || Array.isArray(input)) {
+    return undefined;
+  }
+
+  for (const [key, value] of Object.entries(input)) {
+    // Only `cli` is ours in framework mode: this plugin injects no `index`
+    // there. A framework is free to use `index` for its own build — Cloudflare's
+    // adapter does exactly that — so it must not be skipped.
+    if (key === "cli") {
+      continue;
+    }
+
+    return normalizeServerBuildId(value, root);
+  }
+
+  return undefined;
+}
+
+/**
+ * Prepares a framework's build id for import from the generated CLI.
+ */
+export function normalizeServerBuildId(id: string, root: string): string {
+  const withoutNull = id.replace(/^\0/, "");
+
+  if (isAbsolute(withoutNull)) {
+    return withoutNull;
+  }
+
+  // A scheme longer than one character means a virtual id, not a Windows
+  // drive letter.
+  if (/^[^/\\:]+:/.test(withoutNull) && !/^[a-zA-Z]:/.test(withoutNull)) {
+    return withoutNull;
+  }
+
+  return resolvePath(root, withoutNull);
 }
 
 export function node(opts: PluginOptions): Plugin {
@@ -218,63 +457,429 @@ export function node(opts: PluginOptions): Plugin {
     throw new Error("opts.environment must not be set to client");
   }
 
+  // Backend mode runs the plugin's own fetch-style entry in the worker and
+  // serves requests through the plugin's middleware. Without an entry, the
+  // plugin only provides the dev runtime for the environment, which is
+  // meant to be shared with a framework (e.g. assigned to `ssr`).
+  const backendMode = opts.entry !== undefined;
+  const devOnly = opts.devOnly === true;
+
+  if (devOnly && !backendMode) {
+    throw new Error(
+      "opts.devOnly requires opts.entry. Without an entry there is nothing to run in dev, and entry-less mode already skips all build and preview configuration.",
+    );
+  }
+
+  // Entry-less mode offers the worker runtime to the environment; a framework
+  // whose dev middleware must evaluate modules in-process opts out here and
+  // keeps its own dev.createEnvironment.
+  const providesDevRuntime = opts.devRuntime !== false;
+
+  if (!providesDevRuntime && backendMode) {
+    throw new Error(
+      "opts.devRuntime cannot be false in backend mode: the plugin's own entry can only be served through its dev runtime.",
+    );
+  }
+
+  if (backendMode && typeof opts.outputRunnableCli === "string") {
+    throw new Error(
+      "opts.outputRunnableCli does not take a module id in backend mode: the CLI already serves the configured entry. Pass true or false instead.",
+    );
+  }
+
   const runtimes = new WeakMap<DevEnvironment, NodeRuntime>();
+  const rpcHosts = new WeakMap<DevEnvironment, NodeRpcHost>();
 
   let command: string;
 
   let root = process.cwd();
 
-  const rolldownInputs: Record<string, string> = { entry: virtualModuleId };
-  if (opts.outputRunnableCli === false) {
-  } else {
-    rolldownInputs.index = virtualServerId;
+  // Captured in configResolved so buildStart can construct a throwaway
+  // environment over the real, fully-merged config.
+  let fullConfig: ResolvedConfig | undefined;
+
+  // Claims observed on the environment before this plugin injects its own
+  // configuration. Reported in configResolved, where the merge outcome is
+  // known.
+  let foreignDevRuntime = false;
+
+  // Client-build discovery for the runnable CLI's static middleware.
+  // Framework mode only: every real framework builds a client environment,
+  // while backend-only projects also have a default `client` environment in
+  // the resolved config whose output directory is never built — baking it
+  // would point the middleware at a stale or wrong directory (the bare dist
+  // root). Mixed client & server backends get an explicit opt-in when that
+  // feature lands.
+  let cliStatic: CliStaticOptions | undefined;
+
+  // Only generate a CLI in framework mode when the user asked for it
+  // explicitly — boolean (auto-discovered framework server build) or string
+  // (adapter module). The default is off there, because the framework normally
+  // supplies its own production runner.
+  const frameworkCliRequested =
+    !backendMode && opts.outputRunnableCli !== undefined && opts.outputRunnableCli !== false;
+
+  // Build input keys. Deliberately not `entry`: React Router (and other
+  // frameworks) use that key for their own server build, and Vite's config
+  // merge silently replaces same-name entries, so sharing it would make the
+  // two backends clobber each other depending on plugin order.
+  const rolldownInputs: Record<string, string> = { index: virtualModuleId };
+  if (opts.outputRunnableCli !== false) {
+    rolldownInputs.cli = virtualServerId;
   }
+
+  // A test runner (vitest boots a Vite dev server to build its transform
+  // pipeline) must not get the worker runtime: the worker eagerly imports the
+  // user's entry through the runner's transform pipeline, and vitest forces
+  // `resolve.noExternal = true` there — so CommonJS dependencies come back
+  // ssr-transformed and crash the evaluator instead of being externalized
+  // the way a real `vp dev` session does. Dev behavior is validated
+  // manually (see the repo's AGENTS.md); tests exercise built artifacts.
+  const isTestRunner = process.env.VITEST !== undefined;
+
+  const createDevEnvironmentFn = (
+    name: string,
+    config: ResolvedConfig,
+    context: CreateDevEnvironmentContext,
+  ): DevEnvironment => {
+    if (isTestRunner) {
+      return createRunnableDevEnvironment(name, config, { ...context, hot: true });
+    }
+
+    const host = createNodeEnvironment(name, config, context, {
+      mode: backendMode ? "backend" : "runtime",
+    });
+
+    if (host.runtime) {
+      runtimes.set(host.environment, host.runtime);
+    }
+
+    if (host.rpcHost) {
+      rpcHosts.set(host.environment, host.rpcHost);
+    }
+
+    return host.environment;
+  };
 
   return {
     name: "vite-plugin-node-env",
 
-    config() {
+    config(userConfig) {
+      const existingEnvironment = readEnvironmentConfig(userConfig, environmentName);
+
+      if (existingEnvironment?.dev?.createEnvironment !== undefined) {
+        foreignDevRuntime = true;
+      }
+
       return {
-        appType: "custom",
-        builder: {
-          async buildApp(builder) {
-            await builder.build(builder.environments[environmentName]);
-          },
-        },
+        appType: userConfig.appType ?? "custom",
+
+        // Opt into the multi-environment builder. An empty object merges
+        // harmlessly with any `builder` config contributed by a framework,
+        // and `buildApp` is provided as a (composable) plugin hook below
+        // instead of a config-level one, which Vite's config merge would
+        // silently replace.
+        builder: {},
+
         environments: {
           [environmentName]: {
             consumer: "server",
-            dev: {
-              createEnvironment(name, config, context) {
-                const { environment, runtime } = createNodeEnvironment(name, config, context);
 
-                runtimes.set(environment, runtime);
+            // With `devRuntime: false` the environment's dev runtime is left
+            // to its owner (usually the framework plugin), so it must not be
+            // claimed here.
+            ...(providesDevRuntime
+              ? {
+                  dev: {
+                    createEnvironment: createDevEnvironmentFn,
+                  },
+                }
+              : {}),
 
-                return environment;
-              },
-            },
-            build: {
-              outDir: `dist/${environmentName}`,
+            // Backend mode owns the environment's build outright. Framework
+            // mode (no `entry`) deliberately injects no build configuration:
+            // the framework supplies the backend, and a user who wants a
+            // runnable entry for it writes a normal `{ fetch }` entry module
+            // and passes it as `entry`.
+            ...(devOnly
+              ? {}
+              : backendMode
+                ? {
+                    build: {
+                      outDir: `dist/${environmentName}`,
 
-              rolldownOptions: {
-                input: rolldownInputs,
+                      rolldownOptions: {
+                        input: rolldownInputs,
 
-                output: {
-                  format: "esm",
-                },
+                        output: {
+                          format: "esm",
+                        },
 
-                external: opts.external,
-                platform: "node",
-              },
-            },
+                        external: opts.external,
+                        platform: "node",
+                      },
+                    },
+                  }
+                : {}),
           },
         },
       };
     },
 
-    configResolved(config) {
-      root = config.root;
-      command = config.command;
+    buildApp: {
+      order: "post",
+
+      async handler(builder) {
+        // devOnly hands the build entirely to whoever owns the environment.
+        // Framework mode builds nothing of its own either: the framework's
+        // build emits the server entry and this plugin writes the runnable
+        // CLI next to it from the writeBundle hook.
+        if (devOnly || !backendMode) {
+          return;
+        }
+
+        const environment = builder.environments[environmentName];
+
+        if (!environment) {
+          throw new Error(`Environment "${environmentName}" does not exist`);
+        }
+
+        // Build only if nothing else (e.g. a framework's buildApp) already
+        // built this environment. When a framework did, the CLI is part of
+        // that build already, since it shares the same merged input.
+        if (!environment.isBuilt) {
+          await builder.build(environment);
+        }
+      },
+    },
+
+    configResolved(resolvedConfig) {
+      root = resolvedConfig.root;
+      command = resolvedConfig.command;
+      fullConfig = resolvedConfig;
+      const logger = resolvedConfig.logger;
+      const environment = readEnvironmentConfig(resolvedConfig, environmentName);
+
+      if (backendMode && !devOnly) {
+        const clobbered = findClobberedInputEntries(getBuildInput(environment), rolldownInputs);
+
+        if (clobbered.length > 0) {
+          logger.warn(
+            `[vite-plugin-node-env] This plugin's build entries for the "${environmentName}" environment ` +
+              `(${clobbered.map((key) => `"${key}"`).join(", ")}) were replaced by an existing build input ` +
+              `from the user config or another plugin, so the backend may not be built. ` +
+              `Vite's config merge silently replaces same-name entries depending on plugin order. ` +
+              `Move the backend to its own environment via opts.environment, or add { devOnly: true } to let ` +
+              `the other plugin own the build.`,
+          );
+        }
+      }
+
+      const createEnvironment = environment?.dev?.createEnvironment;
+
+      // In entry-less mode this plugin has no user entry to run, so its dev
+      // runtime is only an offer. A framework owning the environment instead is
+      // the intended arrangement, not a conflict, so staying silent is correct.
+      // The comparison still has to happen unconditionally: it is what
+      // distinguishes "lost the merge" from "won the merge" below. When the
+      // plugin does not provide a dev runtime at all, there is nothing to
+      // compare and nothing to warn about.
+      if (providesDevRuntime) {
+        if (createEnvironment !== undefined && createEnvironment !== createDevEnvironmentFn) {
+          if (backendMode) {
+            logger.warn(
+              `[vite-plugin-node-env] Another plugin replaced the dev runtime (dev.createEnvironment) for the "${environmentName}" environment; this plugin's worker runtime was overridden by config merge order. ` +
+                `Pick an environment name not owned by the other plugin via opts.environment.`,
+            );
+          }
+        } else if (foreignDevRuntime) {
+          logger.warn(
+            `[vite-plugin-node-env] Another plugin also configures dev.createEnvironment for the "${environmentName}" environment. ` +
+              `This plugin's worker runtime won by config merge order and the other plugin's dev runtime is unused.`,
+          );
+        }
+      }
+
+      // srvx is checked here rather than in buildStart so a dev session fails with the
+      // same clear message instead of a bundler error surfaced later from the
+      // generated module.
+      const emitsBuildCode = command === "build" && !devOnly;
+      const cliGenerated =
+        emitsBuildCode && (backendMode ? opts.outputRunnableCli !== false : frameworkCliRequested);
+      const nodeWrapper = backendMode && serverType === "node" && !(devOnly && command === "build");
+
+      if (cliGenerated || nodeWrapper) {
+        const reasons: string[] = [];
+
+        if (cliGenerated) {
+          reasons.push("the runnable CLI imports srvx");
+        }
+
+        if (nodeWrapper) {
+          reasons.push('serverType "node" wraps the entry with srvx/node');
+        }
+
+        assertSrvxIsResolvable(root, reasons);
+      }
+
+      // Static middleware discovery is framework-only: see the `cliStatic`
+      // declaration above for why backend mode must not bake a client dir.
+      if (cliGenerated && frameworkCliRequested) {
+        const serverBuild = readEnvironmentConfig(resolvedConfig, environmentName)?.build;
+        const clientBuild = readEnvironmentConfig(resolvedConfig, "client")?.build;
+
+        const serverOutDir = serverBuild?.outDir
+          ? resolvePath(root, serverBuild.outDir)
+          : resolvePath(root, `dist/${environmentName}`);
+        const clientOutDir = clientBuild?.outDir
+          ? resolvePath(root, clientBuild.outDir)
+          : undefined;
+
+        if (clientOutDir !== undefined) {
+          const relative = relativePath(serverOutDir, clientOutDir).replace(/\\/g, "/");
+
+          // A client dir that encloses the server build would also serve the
+          // server bundle as static files, before the framework handler
+          // applies its own controls.
+          const toServer = relativePath(clientOutDir, serverOutDir).replace(/\\/g, "/");
+          const serverInsideClient =
+            toServer !== "" &&
+            toServer !== ".." &&
+            !toServer.startsWith("../") &&
+            !isAbsolute(toServer);
+
+          if (relative !== "" && !isAbsolute(relative) && !serverInsideClient) {
+            // Resolved via import.meta.url at runtime, so the CLI works no
+            // matter which directory it is launched from.
+            cliStatic = { clientDir: relative, base: resolvedConfig.base };
+          } else if (serverInsideClient) {
+            logger.warn(
+              `[vite-plugin-node-env] The client build output (${clientOutDir}) contains the server build output (${serverOutDir}); ` +
+                `serving it would also expose the server bundle as static files, ` +
+                `so the runnable CLI will serve server responses only, without static assets.`,
+            );
+          } else {
+            logger.warn(
+              `[vite-plugin-node-env] The client build output (${clientOutDir}) is not reachable ` +
+                `via a relative path from the server build output (${serverOutDir}); ` +
+                `the runnable CLI will serve server responses only, without static assets.`,
+            );
+          }
+        }
+      }
+    },
+
+    /**
+     * Framework mode, opt-in runnable CLI.
+     *
+     * Written after the framework's own build completes rather than injected
+     * as an extra build input: some frameworks' tooling (dev-server plugins,
+     * preview plugins, adapters) assumes the environment's build input is a
+     * single string, which a second input would break. The environment's
+     * emitted server entry is discovered from the actual bundle.
+     *
+     * Output hooks only run during builds, so dev sessions never generate a
+     * CLI; the command guard below keeps that true even if some future
+     * code path invokes output hooks outside a build.
+     */
+    writeBundle: {
+      order: "post",
+
+      async handler(outputOptions, bundle) {
+        if (
+          command !== "build" ||
+          backendMode ||
+          !frameworkCliRequested ||
+          fullConfig === undefined
+        ) {
+          return;
+        }
+
+        const environment = this.environment;
+
+        if (environment !== undefined && environment.name !== environmentName) {
+          return;
+        }
+
+        const outDir = outputOptions.dir;
+
+        if (outDir === undefined) {
+          return;
+        }
+
+        const chunks = Object.values(
+          bundle as Record<string, PartialBundleEntry | undefined>,
+        ).filter((entry): entry is PartialBundleEntry => {
+          return entry?.type === "chunk" && entry.isEntry === true;
+        });
+
+        if (chunks.length === 0) {
+          return;
+        }
+
+        // With a single entry the choice is obvious. With several (some
+        // adapters add their own), pick the one matching the framework's
+        // server build from the environment's build input.
+        let entryFile: string | undefined;
+
+        if (chunks.length === 1) {
+          entryFile = chunks[0].fileName;
+        } else {
+          const serverInput = findFrameworkServerBuild(
+            getBuildInput(readEnvironmentConfig(fullConfig, environmentName)),
+            root,
+          );
+
+          const match = chunks.find((chunk) => {
+            const facade = chunk.facadeModuleId?.replace(/^\0/, "").replace(/\\/g, "/");
+
+            return (
+              facade !== undefined &&
+              serverInput !== undefined &&
+              facade === normalizeServerBuildId(serverInput, root).replace(/\\/g, "/")
+            );
+          });
+
+          entryFile = match?.fileName;
+        }
+
+        if (entryFile === undefined) {
+          fullConfig.logger.warn(
+            `[vite-plugin-node-env] The runnable CLI was skipped: the "${environmentName}" environment ` +
+              `has multiple build entries and none of them could be identified as the framework's server build.`,
+          );
+
+          return;
+        }
+
+        // A module id is turned into a relative import from the emitted CLI
+        // (absolute Windows paths are not valid ESM specifiers, and relative
+        // paths survive moving the project around). Virtual ids pass through.
+        let importSource: string;
+
+        if (typeof opts.outputRunnableCli === "string") {
+          const adapterId = normalizeServerBuildId(opts.outputRunnableCli, root);
+
+          importSource = isAbsolute(adapterId)
+            ? (() => {
+                const rel = relativePath(outDir, adapterId).replace(/\\/g, "/");
+
+                // ESM specifiers must be explicitly relative.
+                return rel.startsWith(".") ? rel : `./${rel}`;
+              })()
+            : adapterId;
+        } else {
+          importSource = `./${entryFile.replace(/\\/g, "/")}`;
+        }
+
+        const cliPath = joinPath(outDir, "cli.js");
+
+        writeFileSync(cliPath, serverCliCode(serverType, importSource, cliStatic));
+
+        fullConfig.logger.info(
+          `[vite-plugin-node-env] runnable CLI written to ${relativePath(root, cliPath).replace(/\\/g, "/")}`,
+        );
+      },
     },
 
     applyToEnvironment(environment) {
@@ -298,6 +903,13 @@ export function node(opts: PluginOptions): Plugin {
 
       async handler(id) {
         if (id === resolvedVirtualModuleId) {
+          if (opts.entry === undefined) {
+            throw new Error(
+              `${virtualModuleId} was imported, but no entry option was configured for this plugin. ` +
+                `In entry-less (runtime provider) mode the environment's modules are driven through environment.runner.import() instead.`,
+            );
+          }
+
           // A bare relative path like "src/index.ts" (no leading "./" or "/") would
           // otherwise be mistaken for a bare module specifier by the resolver.
           const entryPath = isAbsolute(opts.entry) ? opts.entry : resolvePath(root, opts.entry);
@@ -311,32 +923,66 @@ export function node(opts: PluginOptions): Plugin {
           const entryId = resolved.id;
 
           if (command === "build") {
-            return getBuildCode(entryPath, serverType, opts);
+            // Surface a wrong-shaped entry now rather than at server start.
+            // The generated build code no longer carries runtime `typeof`
+            // checks, so this is the only place the shape is verified.
+            await validateEntryShape(resolved.id, serverType, this);
+
+            return getBuildCode(entryPath, serverType);
           }
 
           return getDevCode(entryPath, entryId, serverType, opts);
         } else if (id === resolvedVirtualServerId) {
-          return serverCliCode;
+          // Backend mode: the CLI is a build input of this plugin's own build
+          // and serves its entry module. Framework mode does not build this
+          // module at all — its CLI is written by the writeBundle hook and
+          // serves the framework's own build output (or an adapter around it).
+          return serverCliCode(serverType, virtualModuleId, cliStatic);
         }
       },
     },
 
     configureServer(server) {
+      // Without this plugin's dev runtime the environment — and with it every
+      // dev request — is owned by another plugin. There is nothing to wire
+      // up. The same applies under a test runner, which gets a plain
+      // environment above.
+      if (!providesDevRuntime || isTestRunner) {
+        return;
+      }
+
       const environment = server.environments[environmentName];
 
       if (!environment) {
         throw new Error(`Environment "${environmentName}" does not exist`);
       }
 
+      if (!backendMode) {
+        // Runtime-provider mode: the environment is driven through
+        // runner.import() (usually by a framework's dev middleware), so no
+        // request middleware is registered by this plugin.
+        const rpcHost = rpcHosts.get(environment);
+
+        if (!rpcHost) {
+          throw new Error(noRuntimeMessage(environmentName));
+        }
+
+        server.httpServer?.once("close", () => {
+          void rpcHost.close();
+        });
+
+        return;
+      }
+
       const runtime = runtimes.get(environment);
 
       if (!runtime) {
-        throw new Error(`No runtime exists for environment "${environmentName}"`);
+        throw new Error(noRuntimeMessage(environmentName));
       }
 
       return () => {
-        server.middlewares.use(createNodeRequestHandler(runtime));
         server.middlewares.use(nodeRequestLogger(server.config.logger));
+        server.middlewares.use(createNodeRequestHandler(runtime));
 
         server.httpServer?.once("close", () => {
           void runtime.close();
@@ -345,14 +991,20 @@ export function node(opts: PluginOptions): Plugin {
     },
 
     configurePreviewServer(server) {
+      if (!backendMode || devOnly) {
+        // The environment's build and preview are owned by something else
+        // (usually a framework plugin).
+        return;
+      }
+
       const node = createNodeRuntime({
         mode: "preview",
         entry: resolvePreviewEntry(server, environmentName),
       });
 
       return () => {
-        server.middlewares.use(createNodeRequestHandler(node.runtime));
         server.middlewares.use(nodeRequestLogger(server.config.logger));
+        server.middlewares.use(createNodeRequestHandler(node.runtime));
 
         server.httpServer?.once("close", () => {
           void node.runtime.close();
@@ -380,7 +1032,16 @@ export function node(opts: PluginOptions): Plugin {
   };
 }
 
-const serverEntryFileName = "entry.js";
+function noRuntimeMessage(environmentName: string): string {
+  return (
+    `No runtime exists for environment "${environmentName}" — another plugin may have replaced its dev runtime (dev.createEnvironment). ` +
+    `Pick a different environment name via opts.environment.`
+  );
+}
+
+// Must match the `index` build input key; preview loads the built backend from
+// the environment's outDir by this name.
+const serverEntryFileName = "index.js";
 
 export function resolvePreviewEntry(server: PreviewServer, environmentName: string): string {
   const environment = server.config.environments[environmentName];

@@ -1,0 +1,22 @@
+{
+  "name": "backend-only",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vp dev",
+    "build": "tsc && vp build",
+    "preview": "vp preview"
+  },
+  "dependencies": {
+    "hono": "^4.13.8",
+    "srvx": "^1.0.5"
+  },
+  "devDependencies": {
+    "@ktrain5369/vite-plugin-node-env": "workspace:*",
+    "@types/node": "catalog:",
+    "typescript": "catalog:",
+    "vite": "catalog:",
+    "vite-plus": "catalog:"
+  }
+}
